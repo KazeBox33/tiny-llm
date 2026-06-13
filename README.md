@@ -1,7 +1,12 @@
-# tiny-llm
+# Qwen3 Inference from Scratch
 
 [![CI (main)](https://github.com/skyzh/tiny-llm/actions/workflows/main.yml/badge.svg)](https://github.com/skyzh/tiny-llm/actions/workflows/main.yml)
 [![Built with Raft](https://raw.githubusercontent.com/raft-builders/awesome-raft-build/main/badge/built-with-raft.svg)](https://raft.build)
+
+This repository records my step-by-step implementation of the
+[skyzh/tiny-llm](https://github.com/skyzh/tiny-llm) course. It keeps the latest
+course roadmap and source organization while tracking my own code, experiments,
+and learning progress.
 
 tiny-llm is a hands-on course for systems engineers who want to understand LLM
 inference end to end. You can think of it as an LLM-serving counterpart to
