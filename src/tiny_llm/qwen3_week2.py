@@ -1,93 +1,12 @@
-from dataclasses import dataclass
-from types import MappingProxyType
-from typing import Any
-
 import mlx.core as mx
-
-from .embedding import Embedding  # noqa: F401 - learner checkpoint dependency
+from .basics import silu,linear
+from .attention import scaled_dot_product_attention_grouped
+from .layer_norm import RMSNorm
+from .positional_encoding import RoPE
+from typing import Any
+from .embedding import Embedding
+from .quantize import dequantize_linear, QuantizedWeights
 from .kv_cache import TinyKvCache
-from .quantize import QuantizedWeights, dequantize_linear  # noqa: F401
-from .week2_kernels import (
-    FastRMSNorm,  # noqa: F401 - learner checkpoint dependency
-    FastRoPE,  # noqa: F401 - learner checkpoint dependency
-    scaled_dot_product_attention,  # noqa: F401 - learner checkpoint dependency
-    swiglu,  # noqa: F401 - learner checkpoint dependency
-)
-
-
-@dataclass(frozen=True)
-class Week2CheckpointFeatures:
-    bounded_kv_capacity: bool = False
-    quantized_weights: bool = False
-    fast_rms_norm: bool = False
-    fast_rope: bool = False
-    fast_swiglu: bool = False
-    simdgroup_matvec: bool = False
-    simdgroup_matmul: bool = False
-    tiled_prefill_attention: bool = False
-
-
-WEEK2_CHECKPOINT_FEATURES = MappingProxyType(
-    {
-        "kv-cache": Week2CheckpointFeatures(),
-        "packed-weights": Week2CheckpointFeatures(quantized_weights=True),
-        "quantized-matvec": Week2CheckpointFeatures(
-            quantized_weights=True, simdgroup_matvec=True
-        ),
-        "simd-matmul": Week2CheckpointFeatures(
-            quantized_weights=True,
-            simdgroup_matvec=True,
-            simdgroup_matmul=True,
-        ),
-        "rmsnorm": Week2CheckpointFeatures(
-            quantized_weights=True,
-            simdgroup_matvec=True,
-            simdgroup_matmul=True,
-            fast_rms_norm=True,
-        ),
-        "rope": Week2CheckpointFeatures(
-            quantized_weights=True,
-            simdgroup_matvec=True,
-            simdgroup_matmul=True,
-            fast_rms_norm=True,
-            fast_rope=True,
-        ),
-        "swiglu": Week2CheckpointFeatures(
-            quantized_weights=True,
-            simdgroup_matvec=True,
-            simdgroup_matmul=True,
-            fast_rms_norm=True,
-            fast_rope=True,
-            fast_swiglu=True,
-        ),
-        "tiled-prefill": Week2CheckpointFeatures(
-            quantized_weights=True,
-            simdgroup_matvec=True,
-            simdgroup_matmul=True,
-            fast_rms_norm=True,
-            fast_rope=True,
-            fast_swiglu=True,
-            tiled_prefill_attention=True,
-        ),
-        "selected": Week2CheckpointFeatures(
-            quantized_weights=True,
-            simdgroup_matvec=True,
-            simdgroup_matmul=True,
-            fast_rms_norm=True,
-            fast_rope=True,
-            fast_swiglu=True,
-            tiled_prefill_attention=True,
-        ),
-    }
-)
-WEEK2_CHECKPOINTS = tuple(WEEK2_CHECKPOINT_FEATURES)
-# Old cache commands select the same evolving cache, never a second cache policy.
-WEEK2_CHECKPOINT_ALIASES = MappingProxyType({"capacity-cache": "kv-cache"})
-WEEK2_CHECKPOINT_CHOICES = (*WEEK2_CHECKPOINTS, *WEEK2_CHECKPOINT_ALIASES)
-
-
-def canonical_week2_checkpoint(checkpoint: str) -> str:
-    return WEEK2_CHECKPOINT_ALIASES.get(checkpoint, checkpoint)
 
 
 class Qwen3MultiHeadAttention:
@@ -97,29 +16,74 @@ class Qwen3MultiHeadAttention:
         num_heads: int,
         num_kv_heads: int,
         head_dim: int,
-        wq: mx.array | QuantizedWeights,
-        wk: mx.array | QuantizedWeights,
-        wv: mx.array | QuantizedWeights,
-        wo: mx.array | QuantizedWeights,
+        wq: QuantizedWeights,
+        wk: QuantizedWeights,
+        wv: QuantizedWeights,
+        wo: QuantizedWeights,
         q_norm: mx.array,
         k_norm: mx.array,
         max_seq_len: int = 32768,
         theta: int = 1000000,
         rms_norm_eps: float = 1e-5,
-        use_fast_rms_norm: bool = True,
-        use_fast_rope: bool = True,
-        use_tiled_prefill_attention: bool = False,
+        use_flash_attention: bool = False,
     ):
-        pass
+        self.hidden_size=hidden_size
+        self.num_heads=num_heads
+        self.num_kv_heads=num_kv_heads
+        self.head_dim=head_dim
+        self.scale=mx.rsqrt(head_dim)
+
+        self.wq=dequantize_linear(wq)
+        self.wk=dequantize_linear(wk)
+        self.wv=dequantize_linear(wv)
+        self.wo=dequantize_linear(wo)
+
+        self.q_norm=RMSNorm(head_dim,q_norm,eps=rms_norm_eps)
+        self.k_norm=RMSNorm(head_dim,k_norm,eps=rms_norm_eps)
+
+        self.rope=RoPE(head_dim,max_seq_len,theta,traditional=False)
+        self.use_flash_attention=use_flash_attention
 
     def __call__(
         self,
         x: mx.array,
-        offsets: int | list[int] | mx.array,
+        offsets: list[int],
         cache: TinyKvCache,
         mask: mx.array | str | None = None,
     ) -> mx.array:
-        pass
+        B,L,_=x.shape
+
+        q=linear(x,self.wq).reshape(B,L,self.num_heads,self.head_dim)
+        k=linear(x,self.wk).reshape(B,L,self.num_kv_heads,self.head_dim)
+        v=linear(x,self.wv).reshape(B,L,self.num_kv_heads,self.head_dim)
+
+        q=self.q_norm(q)
+        k=self.k_norm(k)
+
+        if isinstance(offsets,int): #单条输入
+            offsets=slice(offsets,offsets+L)
+        else:   #batch里多条请求
+            offsets=[slice(i,i+L) for i in offsets]
+
+        q=self.rope(q,offsets)
+        k=self.rope(k,offsets)
+
+        q=q.transpose(0,2,1,3)
+        k=k.transpose(0,2,1,3)
+        v=v.transpose(0,2,1,3)
+
+        k,v,_,mask=cache.update_and_fetch(k,v,mask_length=L,mask=mask)
+
+        out=scaled_dot_product_attention_grouped(
+            q.astype(mx.float32),
+            k.astype(mx.float32),
+            v.astype(mx.float32),
+            scale=self.scale,
+            mask=mask,
+        ).astype(x.dtype)
+
+        out=out.transpose(0,2,1,3).reshape(B,L,self.num_heads*self.head_dim)
+        return linear(out,self.wo)
 
 
 class Qwen3MLP:
@@ -127,10 +91,9 @@ class Qwen3MLP:
         self,
         dim: int,
         hidden_dim: int,
-        w_gate: mx.array | QuantizedWeights,
-        w_up: mx.array | QuantizedWeights,
-        w_down: mx.array | QuantizedWeights,
-        use_fast_swiglu: bool = True,
+        w_gate: QuantizedWeights,
+        w_up: QuantizedWeights,
+        w_down: QuantizedWeights,
     ):
         pass
 
@@ -147,23 +110,20 @@ class Qwen3TransformerBlock:
         head_dim: int,
         intermediate_size: int,
         rms_norm_eps: float,
-        wq: mx.array | QuantizedWeights,
-        wk: mx.array | QuantizedWeights,
-        wv: mx.array | QuantizedWeights,
-        wo: mx.array | QuantizedWeights,
+        wq: QuantizedWeights,
+        wk: QuantizedWeights,
+        wv: QuantizedWeights,
+        wo: QuantizedWeights,
         q_norm: mx.array,
         k_norm: mx.array,
-        w_gate: mx.array | QuantizedWeights,
-        w_up: mx.array | QuantizedWeights,
-        w_down: mx.array | QuantizedWeights,
+        w_gate: QuantizedWeights,
+        w_up: QuantizedWeights,
+        w_down: QuantizedWeights,
         w_input_layernorm: mx.array,
         w_post_attention_layernorm: mx.array,
         max_seq_len: int = 32768,
         theta: int = 1000000,
-        use_fast_rms_norm: bool = True,
-        use_fast_rope: bool = True,
-        use_fast_swiglu: bool = True,
-        use_tiled_prefill_attention: bool = False,
+        use_flash_attention: bool = False,
     ):
         pass
 
@@ -181,16 +141,9 @@ class Qwen3ModelWeek2:
     def __init__(
         self,
         mlx_model: Any,
-        checkpoint: str = "selected",
-        use_mlx_quantized_linear: bool = False,
-        use_bounded_kv_capacity: bool | None = None,
-        use_register_cached_rms_norm: bool | None = None,
-        use_tiled_prefill_attention: bool | None = None,
+        enable_flash_attn: bool = False,
     ):
         self.num_hidden_layers = mlx_model.args.num_hidden_layers
-        pass
-
-    def create_kv_cache(self, capacity: int | None = None) -> list[TinyKvCache]:
         pass
 
     def __call__(
@@ -198,6 +151,5 @@ class Qwen3ModelWeek2:
         inputs: mx.array,
         offset: int,
         cache: list[TinyKvCache],
-        logits_to_keep: int | None = None,
     ) -> mx.array:
         pass

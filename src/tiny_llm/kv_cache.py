@@ -1,10 +1,7 @@
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Optional
+from typing import Optional
 
 import mlx.core as mx
-
-if TYPE_CHECKING:
-    from .paged_kv_cache import PagedKvMetadata
 
 
 class TinyKvCache(ABC):
@@ -26,33 +23,15 @@ class TinyKvCache(ABC):
             mask: The mask to use (only used in batching mode)
 
         Returns:
-            The updated keys, updated values, sequence length, and mask. On
-            On Week 2 Day 1, the mask is passed through unchanged. Week 3 Day 1
-            uses the sequence length and mask to construct a dense batch.
+            A tuple of the updated key-value cache, the updated value, the sequence length, and the mask.
+            In week 2 day 1, we only need to return the updated key-value cache, the updated value.
+            In week 2 day 6/7, we need to return the updated key-value cache, the updated value, the sequence length, and the mask.
+            so that the batching kv cache can use this information to generate the mask.
         """
-
-    def release(self):
-        pass
-
-    def materialize(self):
-        """Evaluate owned K/V storage without changing its logical layout."""
-        pass
-
-    def update_and_fetch_paged(
-        self,
-        key: mx.array,
-        value: mx.array,
-        mask_length: int | None = None,
-        mask: mx.array | str | None = None,
-    ) -> "PagedKvMetadata":
-        pass
-
-    def rewind(self, n: int):
-        pass
 
 
 class BatchingKvCache(TinyKvCache):
-    def __init__(self, max_active_requests: int, max_seq_len: int | None = None):
+    def __init__(self, max_active_requests: int, max_seq_len: int):
         self.max_active_requests = max_active_requests
         self.max_seq_len = max_seq_len
 
@@ -65,15 +44,6 @@ class BatchingKvCache(TinyKvCache):
     ) -> tuple[mx.array, mx.array, int, Optional[mx.array]]:
         pass
 
-    def update_and_fetch_paged(
-        self,
-        keys: mx.array,
-        values: mx.array,
-        mask_length: int | None = None,
-        mask: mx.array | str | None = None,
-    ) -> "PagedKvMetadata":
-        pass
-
     def add_request(self, prefilled: TinyKvCache, id: int):
         pass
 
@@ -82,34 +52,9 @@ class BatchingKvCache(TinyKvCache):
 
 
 class TinyKvFullCache(TinyKvCache):
-    def __init__(self, capacity: int | None = None, growth_step: int = 256):
-        if capacity is not None and (
-            not isinstance(capacity, int) or isinstance(capacity, bool) or capacity < 0
-        ):
-            raise ValueError("capacity must be a non-negative integer or None")
-        if type(growth_step) is not int or growth_step <= 0:
-            raise ValueError("growth_step must be a positive integer")
+    def __init__(self):
         self.key_values = None
         self.offset = 0
-        self.capacity = capacity
-        self.growth_step = growth_step
-        self.logical_copy_bytes = 0
-        self.physical_growth_copy_bytes = 0
-        self.slice_write_bytes = 0
-        self.growth_copy_bytes = 0
-
-    @property
-    def uses_capacity(self) -> bool:
-        return self.capacity is not None
-
-    @property
-    def allocated_capacity(self) -> int:
-        """Number of allocated slots; distinct from the optional hard bound."""
-        pass
-
-    def _logical_key_values(self) -> tuple[mx.array, mx.array]:
-        """Return only initialized tokens, never the unused physical tail."""
-        pass
 
     def update_and_fetch(
         self,
@@ -118,14 +63,21 @@ class TinyKvFullCache(TinyKvCache):
         mask_length: int | None = None,
         mask: mx.array | str | None = None,
     ) -> tuple[mx.array, mx.array, int, Optional[mx.array]]:
-        pass
+        assert key.shape==value.shape
+        B,H,S,D=key.shape
 
-    def materialize(self):
-        pass
+        if self.key_values is None:
+            assert self.offset==0
+            self.key_values=(key,value)
+            self.offset=S
+            return key,value,self.offset,mask
 
-    def reset(self):
-        """Reset logical length while retaining the allocated chunks."""
-        pass
+        prev_key,prev_value=self.key_values
+        assert prev_key.shape==(B,H,self.offset,D)
+        assert prev_value.shape==(B,H,self.offset,D)
 
-    def rewind(self, n: int):
-        pass
+        key=mx.concat([prev_key,key],axis=2)
+        value=mx.concat([prev_value,value],axis=2)
+        self.key_values=(key,value)
+        self.offset+=S
+        return key,value,self.offset,mask
