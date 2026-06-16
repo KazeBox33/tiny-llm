@@ -1,44 +1,63 @@
-#include <stdexcept>
-#include <string>
-
 #include "tiny_llm_ext.h"
+
+#include <stdexcept>
 
 namespace tiny_llm_ext {
 
-namespace {
+mx::array quantized_matmul(
+    const mx::array &scales,
+    const mx::array &biases,
+    int group_size,
+    int bits,
+    const mx::array &a,
+    const mx::array &b,
+    bool transpose_b,
+    mx::StreamOrDevice s
+) {
+    if (!transpose_b) {
+        throw std::runtime_error("quantized_matmul currently expects transpose_b=true");
+    }
 
-[[noreturn]] void checkpoint_todo(const char *function, const char *checkpoint) {
-    throw std::runtime_error(std::string(function) + " is a starter stub; implement it in " + checkpoint);
+    if (bits != 4) {
+        throw std::runtime_error("quantized_matmul currently only supports 4-bit weights");
+    }
+
+    if (group_size != 128) {
+        throw std::runtime_error("quantized_matmul currently only supports group_size=128");
+    }
+
+    auto stream = mx::to_stream(s);
+
+    auto out_shape = a.shape();
+    out_shape[1] = b.shape()[0];
+
+    return mx::array(
+        out_shape,
+        a.dtype(),
+        std::make_shared<QuantizedMatmul>(stream, group_size, bits, transpose_b),
+        {scales, biases, a, b}
+    );
 }
 
-}  // namespace
-
-// Week 2, Day 2. Later days extend the dispatch policy behind this API.
-mx::array quantized_matmul(const mx::array &, const mx::array &, int, int, const mx::array &, const mx::array &, bool,
-                           bool, bool, mx::StreamOrDevice) {
-    checkpoint_todo("quantized_matmul", "Week 2, Day 2");
+void QuantizedMatmul::eval_cpu(
+    const std::vector<mx::array> &inputs,
+    std::vector<mx::array> &outputs
+) {
+    throw std::runtime_error("QuantizedMatmul CPU implementation is not implemented yet");
 }
 
-void QuantizedMatmul::eval_cpu(const std::vector<mx::array> &, std::vector<mx::array> &) {
-    checkpoint_todo("QuantizedMatmul::eval_cpu", "Week 2, Day 2");
+void QuantizedMatmul::eval_gpu(
+    const std::vector<mx::array> &inputs,
+    std::vector<mx::array> &outputs
+) {
+    throw std::runtime_error("QuantizedMatmul GPU implementation is not implemented yet");
 }
 
-void QuantizedMatmul::eval_gpu(const std::vector<mx::array> &, std::vector<mx::array> &) {
-    checkpoint_todo("QuantizedMatmul::eval_gpu", "Week 2, Day 2");
-}
-
-// Week 3, Day 4. The earlier Week 2 checkpoints keep the readable row lookup.
-mx::array quantized_embedding(const mx::array &, const mx::array &, const mx::array &, const mx::array &, int, int,
-                              mx::StreamOrDevice) {
-    checkpoint_todo("quantized_embedding", "Week 3, Day 4");
-}
-
-void QuantizedEmbedding::eval_cpu(const std::vector<mx::array> &, std::vector<mx::array> &) {
-    checkpoint_todo("QuantizedEmbedding::eval_cpu", "Week 3, Day 4");
-}
-
-void QuantizedEmbedding::eval_gpu(const std::vector<mx::array> &, std::vector<mx::array> &) {
-    checkpoint_todo("QuantizedEmbedding::eval_gpu", "Week 3, Day 4");
+bool QuantizedMatmul::is_equivalent(const mx::Primitive &other) const {
+    const auto &primitive = static_cast<const QuantizedMatmul &>(other);
+    return group_size_ == primitive.group_size_ &&
+           bits_ == primitive.bits_ &&
+           transpose_b_ == primitive.transpose_b_;
 }
 
 }  // namespace tiny_llm_ext
