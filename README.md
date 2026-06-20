@@ -147,6 +147,17 @@ five-day Day 3 to 5 addresses redirect to their renumbered chapters.
 Other topics not covered include quantized or compressed KV caches,
 cross-request prefix caching, fine-tuning, and long-context techniques.
 
+Project notes written during implementation are organized in:
+
+```text
+project-notes/
+  resume/          resume-ready summaries and measurable results
+  benchmarks/      benchmark reports and performance interpretation
+  optimization/    future optimization backlog and bottleneck analysis
+```
+
+## Attribution
+
 ## Community
 
 Join skyzh's Discord server to study with the tiny-llm community.
