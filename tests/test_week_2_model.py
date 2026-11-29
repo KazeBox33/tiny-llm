@@ -1,5 +1,7 @@
 """用两层微型 Qwen3 验证缓存、位置编码和模型输出的完整连接。"""
 
+from unittest.mock import patch
+
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
@@ -7,10 +9,10 @@ import pytest
 from mlx_lm.models.qwen3 import Model, ModelArgs
 
 from tiny_llm.qwen3_week2 import Qwen3ModelWeek2
+from extensions import tiny_llm_ext
 
 
-@pytest.fixture
-def models():
+def tiny_reference(*, tied=True):
     mx.random.seed(7)
     args = ModelArgs(
         model_type="qwen3",
@@ -24,13 +26,51 @@ def models():
         vocab_size=32,
         max_position_embeddings=64,
         rope_theta=1000000,
-        tie_word_embeddings=True,
+        tie_word_embeddings=tied,
     )
     reference = Model(args)
     reference.set_dtype(mx.bfloat16)
     nn.quantize(reference, group_size=128, bits=4)
     mx.eval(reference.parameters())
+    return reference
+
+
+@pytest.fixture
+def models():
+    reference = tiny_reference()
     return Qwen3ModelWeek2(reference), reference
+
+
+@pytest.mark.parametrize("tied", [True, False])
+@pytest.mark.parametrize("checkpoint", ["packed-weights", "quantized-matvec"])
+def test_checkpoint_routes_all_projections_and_matches_mlx(tied, checkpoint):
+    reference = tiny_reference(tied=tied)
+    model = Qwen3ModelWeek2(reference, checkpoint=checkpoint)
+    control = Qwen3ModelWeek2(reference, checkpoint=checkpoint, use_mlx_quantized_linear=True)
+    cache, control_cache = (m.create_kv_cache(capacity=10) for m in (model, control))
+    for length, offset in [(9, 0), (1, 9)]:
+        tokens = mx.arange(offset, offset + length, dtype=mx.int32)[None, :]
+        with patch.object(tiny_llm_ext, "quantized_matmul", wraps=tiny_llm_ext.quantized_matmul) as op:
+            actual = model(tokens, offset, cache)
+            mx.eval(actual)
+            # Q/K/V/O and three MLP projections per layer, plus the vocabulary head.
+            assert op.call_count == 7 * reference.args.num_hidden_layers + 1
+            for call in op.call_args_list:
+                assert call.args[4].shape[0] == length
+                assert call.kwargs["use_simd"] is (checkpoint == "quantized-matvec" and length == 1)
+            op.reset_mock()
+            expected = control(tokens, offset, control_cache)
+            mx.eval(expected)
+            op.assert_not_called()
+        assert actual.dtype == expected.dtype == mx.bfloat16
+        assert actual.shape == expected.shape == (1, length, reference.args.vocab_size)
+        assert mx.allclose(actual, expected, rtol=0.05, atol=0.05).item()
+        assert all(c.offset == offset + length for c in cache)
+
+
+def test_unknown_checkpoint_rejected():
+    with pytest.raises(ValueError, match="unknown Week 2 checkpoint"):
+        Qwen3ModelWeek2(None, checkpoint="typo")
 
 
 @pytest.mark.parametrize("capacity", [None, 7], ids=["concat", "bounded"])

@@ -21,8 +21,24 @@ parser.add_argument("--sampler-top-p", type=float, default=None)
 parser.add_argument("--sampler-top-k", type=int, default=None)
 parser.add_argument("--enable-thinking", action="store_true")
 parser.add_argument("--enable-flash-attn", action="store_true")
+parser.add_argument("--week2-checkpoint", help="Week 2 packed projection path: packed-weights or quantized-matvec")
+parser.add_argument("--max-tokens", type=int, help="Limit learner generation (without a draft model)")
 
 args = parser.parse_args()
+week2_options = {}
+if args.week2_checkpoint is not None:
+    if args.solution != "tiny_llm" or args.loader != "week2":
+        parser.error("--week2-checkpoint requires --solution tiny_llm --loader week2")
+    from tiny_llm.qwen3_week2 import SIMDGROUP_MATVEC_BY_CHECKPOINT
+
+    if args.week2_checkpoint not in SIMDGROUP_MATVEC_BY_CHECKPOINT:
+        parser.error(f"--week2-checkpoint must be one of {tuple(SIMDGROUP_MATVEC_BY_CHECKPOINT)}")
+    week2_options["checkpoint"] = args.week2_checkpoint
+generation_options = {}
+if args.max_tokens is not None:
+    if args.max_tokens < 0 or args.solution != "tiny_llm" or args.draft_model:
+        parser.error("--max-tokens requires nonnegative length and a learner model without a draft")
+    generation_options["max_tokens"] = args.max_tokens
 
 use_mlx = False
 if args.solution == "tiny_llm":
@@ -77,7 +93,7 @@ with mx.stream(mx.gpu if args.device == "gpu" else mx.cpu):
                 f"Using week2 loader with flash_attn={args.enable_flash_attn} thinking={args.enable_thinking} for {args.model}"
             )
             tiny_llm_model = models.dispatch_model(
-                args.model, mlx_model, week=2, enable_flash_attn=args.enable_flash_attn
+                args.model, mlx_model, week=2, enable_flash_attn=args.enable_flash_attn, **week2_options
             )
             if draft_mlx_model is not None:
                 print(f"Using draft model {args.draft_model}")
@@ -86,6 +102,7 @@ with mx.stream(mx.gpu if args.device == "gpu" else mx.cpu):
                     draft_mlx_model,
                     week=2,
                     enable_flash_attn=args.enable_flash_attn,
+                    **week2_options,
                 )
             else:
                 draft_tiny_llm_model = None
@@ -120,7 +137,7 @@ with mx.stream(mx.gpu if args.device == "gpu" else mx.cpu):
             args.sampler_temp, top_p=args.sampler_top_p, top_k=args.sampler_top_k
         )
         if args.loader == "week1":
-            simple_generate(tiny_llm_model, tokenizer, prompt, sampler=sampler)
+            simple_generate(tiny_llm_model, tokenizer, prompt, sampler=sampler, **generation_options)
         elif args.loader in ("week2", "week3"):
             if draft_tiny_llm_model is not None:
                 speculative_generate(
@@ -131,7 +148,7 @@ with mx.stream(mx.gpu if args.device == "gpu" else mx.cpu):
                     prompt,
                 )
             else:
-                simple_generate_with_kv_cache(tiny_llm_model, tokenizer, prompt)
+                simple_generate_with_kv_cache(tiny_llm_model, tokenizer, prompt, **generation_options)
     else:
         sampler = mlx_lm.sample_utils.make_sampler(
             args.sampler_temp, top_p=args.sampler_top_p, top_k=args.sampler_top_k

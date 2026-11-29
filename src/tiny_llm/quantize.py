@@ -58,6 +58,7 @@ class QuantizedWeights:
         weight: mx.array,
         *,
         use_simdgroup_matvec: bool = True,
+        use_mlx_quantized_linear: bool = False,
     ):
         self.scales = scales
         self.biases = biases
@@ -65,9 +66,12 @@ class QuantizedWeights:
         self.bits = bits  # 表示每个量化值用多少bit
         self.weight = weight
         self.use_simdgroup_matvec = use_simdgroup_matvec
+        self.use_mlx_quantized_linear = use_mlx_quantized_linear
 
     @staticmethod
-    def from_mlx_layer(mlx_layer: Any, *, use_simdgroup_matvec: bool = True) -> "QuantizedWeights":
+    def from_mlx_layer(
+        mlx_layer: Any, *, use_simdgroup_matvec: bool = True, use_mlx_quantized_linear: bool = False
+    ) -> "QuantizedWeights":
         return QuantizedWeights(  # 从已经加载好的量化层面提取出量化权重信息
             scales=mlx_layer.scales,
             biases=mlx_layer.biases,
@@ -75,6 +79,7 @@ class QuantizedWeights:
             bits=mlx_layer.bits,
             weight=mlx_layer.weight,
             use_simdgroup_matvec=use_simdgroup_matvec,
+            use_mlx_quantized_linear=use_mlx_quantized_linear,
         )
 
 
@@ -148,6 +153,12 @@ def quantized_linear(  # 4bit  bf16
     w: QuantizedWeights,
     bias: mx.array | None = None,
 ) -> mx.array:
+    if w.use_mlx_quantized_linear:
+        output = mx.quantized_matmul(
+            x, w.weight, w.scales, w.biases, transpose=True, group_size=w.group_size, bits=w.bits
+        )
+        return output if bias is None else output + bias
+
     rows = prod(x.shape[:-1])
     operation = (
         quantized_matvec_custom if rows <= 8 and w.use_simdgroup_matvec
