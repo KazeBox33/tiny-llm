@@ -235,7 +235,7 @@ void QuantizedMatmul::eval_gpu(    //  (768,768)
         kernel_name = use_matvec ? "quantized_matvec_x2_w4a16_g128_f16"
                                 : "quantized_matmul_w4a16_g128_f16";
     } else if (out.dtype() == mx::bfloat16) {
-        kernel_name = use_matvec ? "quantized_matvec_x2_w4a16_g128_bf16"
+        kernel_name = use_matvec ? "quantized_matvec_x4_fast_w4a16_g128_bf16"
                                 : "quantized_matmul_w4a16_g128_bf16";
     } else {
         throw std::runtime_error("QuantizedMatmul GPU only supports float16 and bfloat16");
@@ -256,15 +256,15 @@ void QuantizedMatmul::eval_gpu(    //  (768,768)
     compute_encoder.set_bytes(K, 7);
 
     if (use_matvec) {
-        // Two SIMD groups, each reducing two output columns for one input row.
+        // BF16 uses the course x4 schedule; keep the earlier FP16 x2 path.
         constexpr int simd_width = 32;
         constexpr int simd_groups = 2;
-        constexpr int outputs_per_group = 2;
+        const int outputs_per_group = out.dtype() == mx::bfloat16 ? 4 : 2;
         if (kernel->threadExecutionWidth() != simd_width ||
             kernel->maxTotalThreadsPerThreadgroup() < simd_width * simd_groups) {
             throw std::runtime_error("quantized_matvec requires two 32-lane SIMD groups");
         }
-        constexpr int outputs_per_threadgroup = simd_groups * outputs_per_group;
+        const int outputs_per_threadgroup = simd_groups * outputs_per_group;
         compute_encoder.dispatch_threadgroups(
             MTL::Size((K + outputs_per_threadgroup - 1) / outputs_per_threadgroup, M, 1),
             MTL::Size(simd_width * simd_groups, 1, 1)

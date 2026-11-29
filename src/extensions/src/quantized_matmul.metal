@@ -109,3 +109,65 @@ template <typename T>
 
 instantiate_kernel("quantized_matvec_x2_w4a16_g128_f16", quantized_matvec_x2_w4a16_g128, half);
 instantiate_kernel("quantized_matvec_x2_w4a16_g128_bf16", quantized_matvec_x2_w4a16_g128, bfloat16_t);
+
+// Each nibble stays in place. The matching activation already includes 16^-j.
+inline float dot_masked_halfword(float4 scaled_x, uint halfword) {
+    return dot(scaled_x, float4(halfword & 0x000Fu, halfword & 0x00F0u,
+                                halfword & 0x0F00u, halfword & 0xF000u));
+}
+
+template <typename T>
+[[kernel]] void quantized_matvec_x4_fast_w4a16_g128(
+    device const T* scales [[buffer(0)]],
+    device const T* biases [[buffer(1)]],
+    device const T* a [[buffer(2)]],
+    device const uint32_t* b [[buffer(3)]],
+    device T* out [[buffer(4)]],
+    constant const int& M [[buffer(5)]],
+    constant const int& N [[buffer(6)]],
+    constant const int& K [[buffer(7)]],
+    uint3 group_id [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simd_id [[simdgroup_index_in_threadgroup]]) {
+    const uint row = group_id.y;
+    const uint first_col = group_id.x * 8 + simd_id * 4;
+    if (row >= uint(M) || first_col >= uint(K)) return; // uniform within this SIMD group
+
+    const uint words_per_row = N / 8;
+    const uint groups_per_row = N / 128;
+    const float4 inv_place(1.0f, 1.0f/16, 1.0f/256, 1.0f/4096);
+    float sums[4] = {};
+
+    // Each pair of words is aligned to 16 inputs, so it cannot cross a G128 boundary.
+    for (uint p = 2u * lane; p < words_per_row; p += 2u * 32) {
+        device const T* x = a + size_t(row) * N + p * 8;
+        float4 scaled_x[4];
+        float x_sum = 0.0f;
+        for (uint h = 0; h < 4; ++h) {
+            const uint j = 4 * h;
+            const float4 raw(x[j], x[j+1], x[j+2], x[j+3]);
+            x_sum += raw.x + raw.y + raw.z + raw.w;
+            scaled_x[h] = raw * inv_place;
+        }
+
+        for (uint c = 0; c < 4 && first_col + c < uint(K); ++c) {
+            const uint col = first_col + c;
+            device const uint32_t* words = b + size_t(col) * words_per_row + p;
+            const uint w0 = words[0], w1 = words[1];
+            const float qdot = dot_masked_halfword(scaled_x[0], w0)
+                             + dot_masked_halfword(scaled_x[1], w0 >> 16)
+                             + dot_masked_halfword(scaled_x[2], w1)
+                             + dot_masked_halfword(scaled_x[3], w1 >> 16);
+            const size_t g = size_t(col) * groups_per_row + p / 16;
+            sums[c] += float(scales[g]) * qdot + float(biases[g]) * x_sum;
+        }
+    }
+
+    // Lanes without a word pair still contribute zero to all valid reductions.
+    for (uint c = 0; c < 4 && first_col + c < uint(K); ++c) {
+        const float total = simd_sum(sums[c]);
+        if (lane == 0) out[size_t(row) * K + first_col + c] = static_cast<T>(total);
+    }
+}
+
+instantiate_kernel("quantized_matvec_x4_fast_w4a16_g128_bf16", quantized_matvec_x4_fast_w4a16_g128, bfloat16_t);
