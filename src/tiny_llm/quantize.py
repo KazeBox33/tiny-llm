@@ -81,8 +81,14 @@ def quantized_matmul(
     b: mx.array,
     transpose_b: bool = False,
     *,
-    use_simd: bool = True,
+    use_simd: bool | None = None,
+    use_simdgroup: bool | None = None,
 ) -> mx.array:
+    # The current textbook calls the learner fork's use_simd switch use_simdgroup.
+    if use_simd is not None and use_simdgroup is not None and use_simd != use_simdgroup:
+        raise ValueError("use_simd and use_simdgroup disagree")
+    if use_simd is None:
+        use_simd = use_simdgroup if use_simdgroup is not None else True
     *batch_dims, hidden_dim = a.shape
     a = a.reshape(-1, hidden_dim)
     scales = mx.contiguous(scales)
