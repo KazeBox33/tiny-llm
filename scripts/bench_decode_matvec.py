@@ -9,6 +9,7 @@ import subprocess
 import sys
 from functools import partial
 from importlib.metadata import version
+from inspect import signature
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -25,11 +26,16 @@ def worker(args):
     for module in (quantize, tiny_llm_ext):
         if not Path(module.__file__).resolve().is_relative_to(root):
             raise RuntimeError(f"wrong checkout loaded: {module.__file__}")
-    quantize.quantized_matmul = partial(
-        quantize.quantized_matmul, use_simd=args.worker != "vanilla"
-    )
+    enabled = args.worker != "vanilla"
+    model_options, weight_options = {}, {}
+    if "checkpoint" in signature(Qwen3ModelWeek2).parameters:
+        model_options["checkpoint"] = "quantized-matvec" if enabled else "packed-weights"
+        weight_options["use_simdgroup_matvec"] = enabled
+    else:
+        # The historical x2/x4 checkouts predate per-model checkpoints.
+        quantize.quantized_matmul = partial(quantize.quantized_matmul, use_simd=enabled)
     hf, _ = load(str(args.model))
-    model = Qwen3ModelWeek2(hf)
+    model = Qwen3ModelWeek2(hf, **model_options)
     mx.random.seed(336)
     layers = {
         "q_proj": hf.model.layers[0].self_attn.q_proj,
@@ -38,7 +44,7 @@ def worker(args):
     }
     operators = {}
     for name, layer in layers.items():
-        w = quantize.QuantizedWeights.from_mlx_layer(layer)
+        w = quantize.QuantizedWeights.from_mlx_layer(layer, **weight_options)
         if w.scales.dtype != mx.bfloat16 or w.group_size != 128 or w.bits != 4:
             raise ValueError("expected BF16 W4/G128")
         k, words = w.weight.shape

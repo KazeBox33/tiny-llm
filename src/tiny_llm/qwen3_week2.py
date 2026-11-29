@@ -9,6 +9,10 @@ from .quantize import QuantizedWeights, quantized_linear
 from .kv_cache import TinyKvCache, TinyKvFullCache
 
 
+# Both checkpoints use the same packed weights; only small-row dispatch changes.
+SIMDGROUP_MATVEC_BY_CHECKPOINT = {"packed-weights": False, "quantized-matvec": True}
+
+
 class Qwen3MultiHeadAttention:
     def __init__(
         self,
@@ -197,7 +201,21 @@ class Qwen3ModelWeek2:
         self,
         mlx_model: Any,
         enable_flash_attn: bool = False,
+        *,
+        checkpoint: str = "quantized-matvec",
+        use_mlx_quantized_linear: bool = False,
     ):
+        if checkpoint not in SIMDGROUP_MATVEC_BY_CHECKPOINT:
+            raise ValueError(f"unknown Week 2 checkpoint {checkpoint!r}")
+        self.checkpoint = checkpoint
+
+        def packed(layer):
+            return QuantizedWeights.from_mlx_layer(
+                layer,
+                use_simdgroup_matvec=SIMDGROUP_MATVEC_BY_CHECKPOINT[checkpoint],
+                use_mlx_quantized_linear=use_mlx_quantized_linear,
+            )
+
         self.num_hidden_layers = mlx_model.args.num_hidden_layers
         self.hidden_size=mlx_model.args.hidden_size
         self.vocab_size=mlx_model.args.vocab_size
@@ -206,7 +224,7 @@ class Qwen3ModelWeek2:
         self.embedding=QuantizedEmbedding(
             vocab_size=self.vocab_size,
             embedding_dim=self.hidden_size,
-            weight=QuantizedWeights.from_mlx_layer(mlx_model.model.embed_tokens),
+            weight=packed(mlx_model.model.embed_tokens),
         )
 
         self.layers_inner=[]
@@ -219,15 +237,15 @@ class Qwen3ModelWeek2:
                 head_dim=mlx_model.args.head_dim,
                 intermediate_size=mlx_model.args.intermediate_size,
                 rms_norm_eps=mlx_model.args.rms_norm_eps,
-                wq=QuantizedWeights.from_mlx_layer(mlx_model.model.layers[i].self_attn.q_proj),
-                wk=QuantizedWeights.from_mlx_layer(mlx_model.model.layers[i].self_attn.k_proj),
-                wv=QuantizedWeights.from_mlx_layer(mlx_model.model.layers[i].self_attn.v_proj),
-                wo=QuantizedWeights.from_mlx_layer(mlx_model.model.layers[i].self_attn.o_proj),
+                wq=packed(mlx_model.model.layers[i].self_attn.q_proj),
+                wk=packed(mlx_model.model.layers[i].self_attn.k_proj),
+                wv=packed(mlx_model.model.layers[i].self_attn.v_proj),
+                wo=packed(mlx_model.model.layers[i].self_attn.o_proj),
                 q_norm=mlx_model.model.layers[i].self_attn.q_norm.weight,
                 k_norm=mlx_model.model.layers[i].self_attn.k_norm.weight,
-                w_gate=QuantizedWeights.from_mlx_layer(mlx_model.model.layers[i].mlp.gate_proj),
-                w_up=QuantizedWeights.from_mlx_layer(mlx_model.model.layers[i].mlp.up_proj),
-                w_down=QuantizedWeights.from_mlx_layer(mlx_model.model.layers[i].mlp.down_proj),
+                w_gate=packed(mlx_model.model.layers[i].mlp.gate_proj),
+                w_up=packed(mlx_model.model.layers[i].mlp.up_proj),
+                w_down=packed(mlx_model.model.layers[i].mlp.down_proj),
                 w_input_layernorm=mlx_model.model.layers[i].input_layernorm.weight,
                 w_post_attention_layernorm=mlx_model.model.layers[
                     i
@@ -248,7 +266,7 @@ class Qwen3ModelWeek2:
         if mlx_model.args.tie_word_embeddings:
             self.w_lm_head=None
         else:
-            self.w_lm_head=QuantizedWeights.from_mlx_layer(mlx_model.lm_head)
+            self.w_lm_head=packed(mlx_model.lm_head)
 
         self.mlx_model=mlx_model
 

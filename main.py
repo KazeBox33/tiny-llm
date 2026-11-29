@@ -27,6 +27,7 @@ parser.add_argument(
     help="maximum number of newly emitted non-EOS tokens",
 )
 parser.add_argument("--enable-thinking", action="store_true")
+parser.add_argument("--enable-flash-attn", action="store_true")
 parser.add_argument(
     "--disable-paged-attention",
     action="store_true",
@@ -50,6 +51,20 @@ parser.add_argument(
 )
 
 args = parser.parse_args()
+week2_options = {}
+if args.week2_checkpoint is not None:
+    if args.solution != "tiny_llm" or args.loader != "week2":
+        parser.error("--week2-checkpoint requires --solution tiny_llm --loader week2")
+    from tiny_llm.qwen3_week2 import SIMDGROUP_MATVEC_BY_CHECKPOINT
+
+    if args.week2_checkpoint not in SIMDGROUP_MATVEC_BY_CHECKPOINT:
+        parser.error(f"--week2-checkpoint must be one of {tuple(SIMDGROUP_MATVEC_BY_CHECKPOINT)}")
+    week2_options["checkpoint"] = args.week2_checkpoint
+generation_options = {}
+if args.max_tokens is not None:
+    if args.max_tokens < 0 or args.solution != "tiny_llm" or args.draft_model:
+        parser.error("--max-tokens requires nonnegative length and a learner model without a draft")
+    generation_options["max_tokens"] = args.max_tokens
 
 if args.week2_checkpoint is not None and args.loader != "week2":
     parser.error("--week2-checkpoint requires --loader week2")
@@ -152,7 +167,11 @@ with mx.stream(mx.gpu if args.device == "gpu" else mx.cpu):
             if args.week2_checkpoint is not None:
                 dispatch_kwargs["checkpoint"] = args.week2_checkpoint
             tiny_llm_model = models.dispatch_model(
-                args.model, mlx_model, week=2, **dispatch_kwargs
+                args.model,
+                mlx_model,
+                week=2,
+                enable_flash_attn=args.enable_flash_attn,
+                **dispatch_kwargs,
             )
             if draft_mlx_model is not None:
                 print(f"Using draft model {args.draft_model}")
@@ -161,6 +180,7 @@ with mx.stream(mx.gpu if args.device == "gpu" else mx.cpu):
                     draft_mlx_model,
                     week=2,
                     **dispatch_kwargs,
+                    enable_flash_attn=args.enable_flash_attn,
                 )
             else:
                 draft_tiny_llm_model = None
