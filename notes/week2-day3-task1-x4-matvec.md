@@ -33,3 +33,27 @@ PATH="$PWD/.venv/bin:$PATH" VIRTUAL_ENV="$PWD/.venv" CMAKE_ARGS="-U*Python* -DPy
 | 1 | 关闭 | `quantized_matmul_w4a16_g128_bf16` |
 
 这里确认的是结果与分派，不是整模性能提升。
+
+## 2026-11-29：同机速度对照
+
+Apple M5（24 GiB），macOS 26.5.2，MLX 0.29.1。使用真实 Qwen3 MLX-4bit 权重；三条路径都是 BF16 激活、4-bit 权重、G128。x2 来自本任务之前独立编译的学习代码，x4 与 vanilla 使用本任务版本。不是拿 FP16 x2 和 BF16 x4 比。
+
+| 模型 | vanilla 解码 tok/s | x2 解码 tok/s | x4 解码 tok/s | x4 / vanilla | x4 相对 x2 |
+|---|---:|---:|---:|---:|---:|
+| [0.6B 原始记录](../benchmarks/task1_w4_x4_qwen3_0_6b_m5.json) | 93.79 | 140.87 | 141.04 | 1.50x | +0.12% |
+| [4B 原始记录](../benchmarks/task1_w4_x4_qwen3_4b_m5.json) | 28.76 | 45.84 | 45.59 | 1.59x | -0.55% |
+
+这是**整模型、单请求、已有 KV cache 的固定 token 回放**。先用 32 个 token 做 prefill，再逐个输入相同的 16 个 token；每步用 `mx.eval` 等待 logits 完成。加载模型、分词、采样和第一次预热不计入 decode。每次换版本都独立启动进程，串行运行 x2 → x4 → vanilla → vanilla → x4 → x2；每个进程预热 2 次、测量 3 次，报告 6 个样本的中位单步延迟的倒数。验证三个版本使用的 token 序列完全相同；两个模型各自最后一步的 top-1 也在三个版本间一致。这不是服务端并发吞吐或长上下文测试。
+
+**结论：** 两个协作版本都明显快于一线程一输出的朴素版，但没有观察到 x4 对 x2 的稳定整模收益。4B 的 decode 单步从 vanilla 的 34.77 ms 降到 x4 的 21.94 ms，而 x2 是 21.82 ms。单测第一层的 4B q_proj 时，x2 → x4 为 487 → 445 µs；down_proj 为 297 → 302 µs，lm_head 为 1785 → 1781 µs。算子数据是反复使用相同权重、同步到主机的调用延迟（每条路径 50 次），**不是纯 GPU 内核时间**，不能据此断言整模瓶颈。32 行 prefill 不触发 x4，4B 三种测量均约 361–362 ms。
+
+复现：在当前学习仓库根目录，先编译本任务扩展（见上方验收命令）。然后在临时目录构建 x2。若在个人仓库复现，下面的 x2 提交换成 `23d3762`。
+
+```sh
+ROOT=$PWD
+OLD="$(mktemp -d)/x2"
+git worktree add --detach "$OLD" 9cf770b
+(cd "$OLD/src/extensions" && VIRTUAL_ENV="$ROOT/.venv" PATH="$ROOT/.venv/bin:$PATH" CMAKE_ARGS="-DPython_EXECUTABLE=$ROOT/.venv/bin/python" "$ROOT/.venv/bin/python" build.py)
+SNAP="$HOME/.cache/huggingface/hub/models--Qwen--Qwen3-4B-MLX-4bit/snapshots/52a5ab34fa604bc8af6d3ce0cac0cab10b7eb495"
+.venv/bin/python scripts/bench_decode_matvec.py --x2 "$OLD" --x4 "$ROOT" --model "$SNAP" --out /tmp/task1-4b.json
+```
