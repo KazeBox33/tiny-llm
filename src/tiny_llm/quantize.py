@@ -1,5 +1,7 @@
-import mlx.core as mx
+from math import prod
 from typing import Any
+
+import mlx.core as mx
 
 from extensions import tiny_llm_ext
 
@@ -54,21 +56,25 @@ class QuantizedWeights:
         group_size: int,
         bits: int,
         weight: mx.array,
+        *,
+        use_simdgroup_matvec: bool = True,
     ):
         self.scales = scales
         self.biases = biases
         self.group_size = group_size  # 这个项目里 128个权重共用一组 scale/bias
         self.bits = bits  # 表示每个量化值用多少bit
         self.weight = weight
+        self.use_simdgroup_matvec = use_simdgroup_matvec
 
     @staticmethod
-    def from_mlx_layer(mlx_layer: Any) -> "QuantizedWeights":
+    def from_mlx_layer(mlx_layer: Any, *, use_simdgroup_matvec: bool = True) -> "QuantizedWeights":
         return QuantizedWeights(  # 从已经加载好的量化层面提取出量化权重信息
             scales=mlx_layer.scales,
             biases=mlx_layer.biases,
             group_size=mlx_layer.group_size,
             bits=mlx_layer.bits,
             weight=mlx_layer.weight,
+            use_simdgroup_matvec=use_simdgroup_matvec,
         )
 
 
@@ -122,12 +128,32 @@ def quantized_matmul_vanilla(
     )
 
 
+def quantized_matvec_custom(
+    scales: mx.array,
+    biases: mx.array,
+    group_size: int,
+    bits: int,
+    a: mx.array,
+    b: mx.array,
+    transpose_b: bool = False,
+) -> mx.array:
+    """Run the decode schedule on at most eight flattened activation rows."""
+    if prod(a.shape[:-1]) > 8:
+        raise ValueError("quantized_matvec_custom supports at most 8 input rows")
+    return quantized_matmul(scales, biases, group_size, bits, a, b, transpose_b, use_simdgroup=True)
+
+
 def quantized_linear(  # 4bit  bf16
     x: mx.array,
     w: QuantizedWeights,
     bias: mx.array | None = None,
 ) -> mx.array:
-    output = quantized_matmul(
+    rows = prod(x.shape[:-1])
+    operation = (
+        quantized_matvec_custom if rows <= 8 and w.use_simdgroup_matvec
+        else quantized_matmul_vanilla
+    )
+    output = operation(
         scales=w.scales,
         biases=w.biases,
         group_size=w.group_size,
