@@ -1,74 +1,91 @@
 #pragma once
-
 #include <metal_simdgroup_matrix>
 #include <metal_stdlib>
 
+namespace tiny_llm {
 using namespace metal;
 
-namespace tiny_llm {
-
-// Week 2, Day 4 starter: implement this fixed-shape cooperative loader before
-// using it from quantized_matmul.metal. Each thread owns one contiguous source
-// chunk. Keep the full-tile path branch-free, zero-fill partial tiles, and use
-// TRANSPOSE_DESTINATION only when the matrix operand needs it.
-template <typename T, int ROWS, int COLS, int DESTINATION_STRIDE, int THREADS, bool TRANSPOSE_DESTINATION = false,
-          bool COPY_16_BYTES = false>
+// A 128-thread group covers a 32x32 tile: each thread loads eight neighbors.
+template <typename T>
 struct CooperativeTileLoader {
-    static_assert((ROWS * COLS) % THREADS == 0);
-    static_assert(COLS % ((ROWS * COLS) / THREADS) == 0);
-    static_assert(!COPY_16_BYTES || (!TRANSPOSE_DESTINATION && sizeof(T) * ((ROWS * COLS) / THREADS) == 16));
+    struct alignas(sizeof(T)) Chunk { uchar bytes[8 * sizeof(T)]; };
 
-    struct alignas(sizeof(T)) Read16Bytes {
-        uint8_t values[16];
-    };
+    static void load(threadgroup T* tile, device const T* a, uint row0,
+                     uint rows, uint width, uint start, ushort tid) {
+        uint row = row0 + tid / 4;
+        uint col = (tid % 4) * 8;
+        threadgroup T* dst = tile + tid * 8;
+        if (rows - row0 >= 32) {
+            device const T* src = a + size_t(row) * width + start + col;
+            *reinterpret_cast<threadgroup Chunk*>(dst) = *reinterpret_cast<device const Chunk*>(src);
+        } else if (row < rows) {
+            device const T* src = a + size_t(row) * width + start + col;
+            for (ushort j = 0; j < 8; ++j) dst[j] = src[j];
+        } else {
+            for (ushort j = 0; j < 8; ++j) dst[j] = T(0);
+        }
+    }
 
-    static METAL_FUNC void load(device const T *source, int source_stride, threadgroup T *destination,
-                                uint thread_index, int valid_rows = ROWS, int valid_columns = COLS) {
-        // TODO(Week 2 Day 4): dispatch to a branch-free full-tile load or an
-        // edge-safe load that writes zero outside valid_rows/valid_columns.
+    static void unpack(threadgroup T* tile, device const uint* packed,
+                       device const T* scales, device const T* biases,
+                       uint col0, uint cols, uint width, uint start, ushort tid) {
+        uint col = col0 + tid / 4;
+        threadgroup T* dst = tile + tid * 8;
+        if (col >= cols) {
+            for (ushort j = 0; j < 8; ++j) dst[j] = T(0);
+            return;
+        }
+        size_t g = size_t(col) * (width / 128) + start / 128;
+        uint word = packed[size_t(col) * (width / 8) + start / 8 + tid % 4];
+        float scale = float(scales[g]), bias = float(biases[g]);
+        for (ushort j = 0; j < 8; ++j) {
+            dst[j] = T(float(word & 15u) * scale + bias);
+            word >>= 4;
+        }
     }
 };
 
-// Week 2, Day 4 starter: implement the lane-to-fragment mapping and direct
-// simdgroup_matrix loads used by CooperativeBlockMMA. Do not import a hidden
-// matrix-multiply helper; the exercise owns this fragment bookkeeping.
-METAL_FUNC ushort2 course_matrix_coordinate(ushort lane) {
-    // TODO(Week 2 Day 4): map one SIMD lane to its two 8x8 fragment elements.
-    return ushort2(0);
-}
-
 template <typename T>
-METAL_FUNC void course_load_matrix(thread simdgroup_matrix<T, 8, 8> &matrix, threadgroup const T *source,
-                                   int row_stride, ushort lane) {
-    // TODO(Week 2 Day 4): load the lane's two row-major fragment elements.
-}
-
-template <typename T>
-METAL_FUNC void course_load_transposed_matrix(thread simdgroup_matrix<T, 8, 8> &matrix, threadgroup const T *source,
-                                              int row_stride, ushort lane) {
-    // TODO(Week 2 Day 4): view row-major [output, reduction] storage as the
-    // transposed right-hand matrix without materializing another tile.
-}
-
-template <typename T, typename OutT, int TILE_STRIDE>
 struct CooperativeBlockMMA {
-    simdgroup_matrix<float, 8, 8> accumulators[2][2];
-    ushort simdgroup_index;
-    ushort lane_index;
+    simdgroup_float8x8 sums[2][2];
+    ushort row0, col0;
 
-    METAL_FUNC CooperativeBlockMMA(ushort simdgroup, ushort lane) : simdgroup_index(simdgroup), lane_index(lane) {
-        // TODO(Week 2 Day 4): initialize every accumulator fragment to zero.
+    CooperativeBlockMMA(ushort group) thread
+        : row0((group / 2) * 16), col0((group % 2) * 16) {
+        for (ushort r = 0; r < 2; ++r)
+            for (ushort c = 0; c < 2; ++c)
+                sums[r][c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
 
-    METAL_FUNC void multiply_accumulate(threadgroup const T *left_tile, threadgroup const T *right_tile) {
-        // TODO(Week 2 Day 4): load the four reduction fragments and call
-        // simdgroup_multiply_accumulate for this SIMD group's 16x16 quadrant.
+    void add(threadgroup const T* a, threadgroup const T* w) thread {
+        for (ushort k = 0; k < 32; k += 8) {
+            simdgroup_matrix<T, 8, 8> left[2], right[2];
+            for (ushort i = 0; i < 2; ++i) {
+                simdgroup_load(left[i], a + (row0 + 8 * i) * 32 + k, 32);
+                // W lives in [output, feature] order; load the fragment as W^T.
+                simdgroup_load(right[i], w + (col0 + 8 * i) * 32 + k, 32, ulong2(0), true);
+            }
+            for (ushort r = 0; r < 2; ++r)
+                for (ushort c = 0; c < 2; ++c)
+                    simdgroup_multiply_accumulate(sums[r][c], left[r], right[c], sums[r][c]);
+        }
     }
 
-    METAL_FUNC void store_result_safe(device OutT *output, int output_stride, short2 valid_shape) const {
-        // TODO(Week 2 Day 4): store the lane-owned elements with row/column
-        // guards and cast once from the FP32 accumulators.
+    void store(device T* out, uint row_base, uint col_base,
+               uint rows, uint cols, ushort lane) thread {
+        // Apple 8x8 fragments give each lane two adjacent output elements.
+        uint y = row_base + row0 + ((lane >> 1) & 3) + ((lane >> 2) & 4);
+        uint x = col_base + col0 + (lane & 1) * 2 + ((lane >> 1) & 4);
+        for (ushort r = 0; r < 2; ++r) {
+            uint row = y + r * 8;
+            if (row >= rows) continue;
+            for (ushort c = 0; c < 2; ++c) {
+                uint col = x + c * 8;
+                for (ushort j = 0; j < 2; ++j)
+                    if (col + j < cols)
+                        out[size_t(row) * cols + col + j] = T(sums[r][c].thread_elements()[j]);
+            }
+        }
     }
 };
-
-}  // namespace tiny_llm
+} // namespace tiny_llm
