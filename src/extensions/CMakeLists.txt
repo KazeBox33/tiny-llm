@@ -61,6 +61,8 @@ if(MLX_BUILD_METAL)
     SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/axpby.metal
     ${CMAKE_CURRENT_LIST_DIR}/src/quantized_matmul.metal
+    DEPS
+    ${CMAKE_CURRENT_LIST_DIR}/src/cooperative_matrix.h
     INCLUDE_DIRS
     ${PROJECT_SOURCE_DIR}
     ${MLX_INCLUDE_DIRS}

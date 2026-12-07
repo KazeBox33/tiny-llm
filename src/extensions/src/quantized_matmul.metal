@@ -1,6 +1,7 @@
 #include <metal_stdlib>
 
 #include "mlx/backend/metal/kernels/utils.h"
+#include "cooperative_matrix.h"
 
 template <typename T>
 [[kernel]] void quantized_matmul_w4a16_g128(  // output.shape=[768,768]
@@ -171,3 +172,28 @@ template <typename T>
 }
 
 instantiate_kernel("quantized_matvec_x4_fast_w4a16_g128_bf16", quantized_matvec_x4_fast_w4a16_g128, bfloat16_t);
+
+template <typename T>
+[[kernel]] void quantized_matmul_simdgroup_w4a16_g128(
+    device const T* scales [[buffer(0)]], device const T* biases [[buffer(1)]],
+    device const T* a [[buffer(2)]], device const uint* packed [[buffer(3)]],
+    device T* out [[buffer(4)]], constant int& M [[buffer(5)]],
+    constant int& N [[buffer(6)]], constant int& K [[buffer(7)]],
+    uint3 tile [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+    ushort group [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup T activation_tile[32 * 32], weight_tile[32 * 32];
+    const uint row0 = tile.y * 32, col0 = tile.x * 32;
+    tiny_llm::CooperativeBlockMMA<T> mma(group);
+    for (uint start = 0; start < uint(N); start += 32) {
+        tiny_llm::CooperativeTileLoader<T>::load(activation_tile, a, row0, M, N, start, tid);
+        tiny_llm::CooperativeTileLoader<T>::unpack(weight_tile, packed, scales, biases,
+                                                  col0, K, N, start, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mma.add(activation_tile, weight_tile);
+        // All four SIMD groups must finish reading before the next slice overwrites the tiles.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    mma.store(out, row0, col0, M, K, lane);
+}
+
+instantiate_kernel("quantized_matmul_simdgroup_w4a16_g128_bf16", quantized_matmul_simdgroup_w4a16_g128, bfloat16_t);
