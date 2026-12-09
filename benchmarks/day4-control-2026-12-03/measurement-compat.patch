@@ -1,0 +1,100 @@
+diff --git a/src/extensions/src/axpby.cpp b/src/extensions/src/axpby.cpp
+index 6fa5a3a..213ac2b 100644
+--- a/src/extensions/src/axpby.cpp
++++ b/src/extensions/src/axpby.cpp
+@@ -152,7 +152,7 @@ void Axpby::eval_gpu(const std::vector<mx::array> &inputs, std::vector<mx::array
+     auto kernel = d.get_kernel(kname.str(), library);
+ 
+     // Prepare to encode kernel
+-    auto &compute_encoder = d.get_command_encoder(s.index);
++    auto &compute_encoder = mx::metal::get_command_encoder(s);
+     compute_encoder.set_compute_pipeline_state(kernel);
+ 
+     // Kernel parameters are registered with buffer indices corresponding to
+diff --git a/src/extensions/src/quantized_matmul.cpp b/src/extensions/src/quantized_matmul.cpp
+index 72e78b7..05e2b6d 100644
+--- a/src/extensions/src/quantized_matmul.cpp
++++ b/src/extensions/src/quantized_matmul.cpp
+@@ -242,7 +242,7 @@ void QuantizedMatmul::eval_gpu(    //  (768,768)
+     }
+     auto kernel = d.get_kernel(kernel_name, library);
+ 
+-    auto &compute_encoder = d.get_command_encoder(s.index);
++    auto &compute_encoder = mx::metal::get_command_encoder(s);
+     compute_encoder.set_compute_pipeline_state(kernel);
+ 
+     compute_encoder.set_input_array(scales, 0);
+diff --git a/src/tiny_llm/kv_cache.py b/src/tiny_llm/kv_cache.py
+index 3827142..0350ae6 100644
+--- a/src/tiny_llm/kv_cache.py
++++ b/src/tiny_llm/kv_cache.py
+@@ -136,6 +136,10 @@ class TinyKvFullCache(TinyKvCache):
+         self.growth_copy_bytes += copied_bytes
+         return key,value,self.offset,mask
+ 
++    def release(self):
++        self.key_values = None
++        self.offset = 0
++
+     def reset(self):
+         """清空有效历史；容量模式保留存储，累计计数保持不变。"""
+         self.offset = 0
+diff --git a/src/tiny_llm/quantize.py b/src/tiny_llm/quantize.py
+index a0faf27..4ab9378 100644
+--- a/src/tiny_llm/quantize.py
++++ b/src/tiny_llm/quantize.py
+@@ -70,8 +70,11 @@ class QuantizedWeights:
+ 
+     @staticmethod
+     def from_mlx_layer(
+-        mlx_layer: Any, *, use_simdgroup_matvec: bool = True, use_mlx_quantized_linear: bool = False
++        mlx_layer: Any, *, use_simdgroup_matvec: bool = True, use_mlx_quantized_linear: bool = False,
++        use_simdgroup_matmul: bool = False,
+     ) -> "QuantizedWeights":
++        if use_simdgroup_matmul:
++            raise NotImplementedError("Day 4 is not implemented")
+         return QuantizedWeights(  # 从已经加载好的量化层面提取出量化权重信息
+             scales=mlx_layer.scales,
+             biases=mlx_layer.biases,
+diff --git a/src/tiny_llm/qwen3_week2.py b/src/tiny_llm/qwen3_week2.py
+index 8ccf9e8..48e0c72 100644
+--- a/src/tiny_llm/qwen3_week2.py
++++ b/src/tiny_llm/qwen3_week2.py
+@@ -11,6 +11,9 @@ from .kv_cache import TinyKvCache, TinyKvFullCache
+ 
+ # Both checkpoints use the same packed weights; only small-row dispatch changes.
+ SIMDGROUP_MATVEC_BY_CHECKPOINT = {"packed-weights": False, "quantized-matvec": True}
++from tiny_llm_ref.qwen3_week2 import WEEK2_CHECKPOINT_FEATURES as _course_metadata
++WEEK2_CHECKPOINTS = tuple(SIMDGROUP_MATVEC_BY_CHECKPOINT)
++WEEK2_CHECKPOINT_FEATURES = {name: _course_metadata[name] for name in WEEK2_CHECKPOINTS}
+ 
+ 
+ class Qwen3MultiHeadAttention:
+@@ -280,6 +283,7 @@ class Qwen3ModelWeek2:
+         inputs: mx.array,
+         offset: int,
+         cache: list[TinyKvCache],
++        *, logits_to_keep: int | None = None,
+     ) -> mx.array:
+         if len(cache) != self.num_hidden_layers:
+             raise ValueError(f"expected {self.num_hidden_layers} per-layer caches")
+@@ -298,6 +302,8 @@ class Qwen3ModelWeek2:
+         for layer,layer_cache in zip(self.layers_inner,cache):
+             h=layer(h,offset,layer_cache,mask=mask)
+ 
++        if logits_to_keep is not None:
++            h = h[:, -logits_to_keep:, :]
+         h=self.norm(h)
+ 
+         if self.w_lm_head is not None:
+diff --git a/src/tiny_llm/week2_kernels.py b/src/tiny_llm/week2_kernels.py
+new file mode 100644
+index 0000000..5226d8a
+--- /dev/null
++++ b/src/tiny_llm/week2_kernels.py
+@@ -0,0 +1,5 @@
++def _unavailable(*args, **kwargs):
++    raise NotImplementedError("unexpected later-checkpoint operator on Day 3")
++
++
++FastRMSNorm = FastRoPE = swiglu = dense_prefill_attention_mma = _unavailable
