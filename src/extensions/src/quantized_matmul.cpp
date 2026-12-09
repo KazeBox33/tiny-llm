@@ -230,12 +230,14 @@ void QuantizedMatmul::eval_gpu(    //  (768,768)
 
     auto library = d.get_library("tiny_llm_ext");
     const bool use_matvec = use_simd_ && M > 0 && M <= 8;
+    const bool use_tile = use_simd_ && M > 8 && out.dtype() == mx::bfloat16;
     const char *kernel_name = nullptr;
     if (out.dtype() == mx::float16) { //根据dtype选择kernel
         kernel_name = use_matvec ? "quantized_matvec_x2_w4a16_g128_f16"
                                 : "quantized_matmul_w4a16_g128_f16";
     } else if (out.dtype() == mx::bfloat16) {
         kernel_name = use_matvec ? "quantized_matvec_x4_fast_w4a16_g128_bf16"
+                                : use_tile ? "quantized_matmul_simdgroup_w4a16_g128_bf16"
                                 : "quantized_matmul_w4a16_g128_bf16";
     } else {
         throw std::runtime_error("QuantizedMatmul GPU only supports float16 and bfloat16");
@@ -255,6 +257,15 @@ void QuantizedMatmul::eval_gpu(    //  (768,768)
     compute_encoder.set_bytes(N, 6);
     compute_encoder.set_bytes(K, 7);
 
+    if (use_tile) {
+        if (kernel->threadExecutionWidth() != 32 || kernel->maxTotalThreadsPerThreadgroup() < 128) {
+            throw std::runtime_error("quantized prefill requires four 32-lane SIMD groups");
+        }
+        compute_encoder.dispatch_threadgroups(
+            MTL::Size((K + 31) / 32, (M + 31) / 32, 1), MTL::Size(128, 1, 1)
+        );
+        return;
+    }
     if (use_matvec) {
         // BF16 uses the course x4 schedule; keep the earlier FP16 x2 path.
         constexpr int simd_width = 32;
