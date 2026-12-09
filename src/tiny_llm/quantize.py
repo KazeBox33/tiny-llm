@@ -58,6 +58,7 @@ class QuantizedWeights:
         weight: mx.array,
         *,
         use_simdgroup_matvec: bool = True,
+        use_simdgroup_matmul: bool = False,
         use_mlx_quantized_linear: bool = False,
     ):
         self.scales = scales
@@ -66,11 +67,13 @@ class QuantizedWeights:
         self.bits = bits  # 表示每个量化值用多少bit
         self.weight = weight
         self.use_simdgroup_matvec = use_simdgroup_matvec
+        self.use_simdgroup_matmul = use_simdgroup_matmul
         self.use_mlx_quantized_linear = use_mlx_quantized_linear
 
     @staticmethod
     def from_mlx_layer(
-        mlx_layer: Any, *, use_simdgroup_matvec: bool = True, use_mlx_quantized_linear: bool = False
+        mlx_layer: Any, *, use_simdgroup_matvec: bool = True, use_simdgroup_matmul: bool = False,
+        use_mlx_quantized_linear: bool = False,
     ) -> "QuantizedWeights":
         return QuantizedWeights(  # 从已经加载好的量化层面提取出量化权重信息
             scales=mlx_layer.scales,
@@ -79,6 +82,7 @@ class QuantizedWeights:
             bits=mlx_layer.bits,
             weight=mlx_layer.weight,
             use_simdgroup_matvec=use_simdgroup_matvec,
+            use_simdgroup_matmul=use_simdgroup_matmul,
             use_mlx_quantized_linear=use_mlx_quantized_linear,
         )
 
@@ -160,19 +164,13 @@ def quantized_linear(  # 4bit  bf16
         return output if bias is None else output + bias
 
     rows = prod(x.shape[:-1])
-    operation = (
-        quantized_matvec_custom if rows <= 8 and w.use_simdgroup_matvec
-        else quantized_matmul_vanilla
-    )
-    output = operation(
-        scales=w.scales,
-        biases=w.biases,
-        group_size=w.group_size,
-        bits=w.bits,
-        a=x,
-        b=w.weight,
-        transpose_b=True,
-    )
+    args = (w.scales, w.biases, w.group_size, w.bits, x, w.weight)
+    if rows <= 8 and w.use_simdgroup_matvec:
+        output = quantized_matvec_custom(*args, transpose_b=True)
+    else:
+        output = quantized_matmul(
+            *args, transpose_b=True, use_simdgroup=rows > 8 and w.use_simdgroup_matmul
+        )
 
     if bias is not None:
         output = output + bias

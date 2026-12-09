@@ -1,16 +1,44 @@
+from dataclasses import dataclass
+
 import mlx.core as mx
-from .basics import silu
+from .basics import linear, silu
 from .attention import scaled_dot_product_attention_grouped
 from .layer_norm import RMSNorm
 from .positional_encoding import RoPE
 from typing import Any
-from .embedding import QuantizedEmbedding
-from .quantize import QuantizedWeights, quantized_linear
+from .embedding import Embedding, QuantizedEmbedding
+from .quantize import QuantizedWeights, dequantize_linear, quantized_linear
 from .kv_cache import TinyKvCache, TinyKvFullCache
 
 
-# Both checkpoints use the same packed weights; only small-row dispatch changes.
-SIMDGROUP_MATVEC_BY_CHECKPOINT = {"packed-weights": False, "quantized-matvec": True}
+@dataclass(frozen=True)
+class Week2CheckpointFeatures:
+    quantized_weights: bool = False
+    simdgroup_matvec: bool = False
+    simdgroup_matmul: bool = False
+    bounded_kv_capacity: bool = False
+    fast_rms_norm: bool = False
+    fast_rope: bool = False
+    fast_swiglu: bool = False
+    tiled_prefill_attention: bool = False
+
+
+WEEK2_CHECKPOINT_FEATURES = {
+    "kv-cache": Week2CheckpointFeatures(),
+    "packed-weights": Week2CheckpointFeatures(quantized_weights=True),
+    "quantized-matvec": Week2CheckpointFeatures(quantized_weights=True, simdgroup_matvec=True),
+    "simd-matmul": Week2CheckpointFeatures(
+        quantized_weights=True, simdgroup_matvec=True, simdgroup_matmul=True
+    ),
+}
+WEEK2_CHECKPOINTS = tuple(WEEK2_CHECKPOINT_FEATURES)
+
+
+ProjectionWeight = mx.array | QuantizedWeights
+
+
+def _project(x: mx.array, weight: ProjectionWeight) -> mx.array:
+    return quantized_linear(x, weight) if isinstance(weight, QuantizedWeights) else linear(x, weight)
 
 
 class Qwen3MultiHeadAttention:
@@ -20,10 +48,10 @@ class Qwen3MultiHeadAttention:
         num_heads: int,
         num_kv_heads: int,
         head_dim: int,
-        wq: QuantizedWeights,
-        wk: QuantizedWeights,
-        wv: QuantizedWeights,
-        wo: QuantizedWeights,
+        wq: ProjectionWeight,
+        wk: ProjectionWeight,
+        wv: ProjectionWeight,
+        wo: ProjectionWeight,
         q_norm: mx.array,
         k_norm: mx.array,
         max_seq_len: int = 32768,
@@ -57,9 +85,9 @@ class Qwen3MultiHeadAttention:
     ) -> mx.array:
         B,L,_=x.shape
 
-        q=quantized_linear(x,self.wq).reshape(B,L,self.num_heads,self.head_dim)
-        k=quantized_linear(x,self.wk).reshape(B,L,self.num_kv_heads,self.head_dim)
-        v=quantized_linear(x,self.wv).reshape(B,L,self.num_kv_heads,self.head_dim)
+        q=_project(x,self.wq).reshape(B,L,self.num_heads,self.head_dim)
+        k=_project(x,self.wk).reshape(B,L,self.num_kv_heads,self.head_dim)
+        v=_project(x,self.wv).reshape(B,L,self.num_kv_heads,self.head_dim)
 
         q=self.q_norm(q)
         k=self.k_norm(k)
@@ -87,7 +115,7 @@ class Qwen3MultiHeadAttention:
         ).astype(x.dtype)
 
         out=out.transpose(0,2,1,3).reshape(B,L,self.num_heads*self.head_dim)
-        return quantized_linear(out,self.wo)
+        return _project(out,self.wo)
 
 
 class Qwen3MLP:
@@ -95,9 +123,9 @@ class Qwen3MLP:
         self,
         dim: int,
         hidden_dim: int,
-        w_gate: QuantizedWeights,
-        w_up: QuantizedWeights,
-        w_down: QuantizedWeights,
+        w_gate: ProjectionWeight,
+        w_up: ProjectionWeight,
+        w_down: ProjectionWeight,
     ):
         self.dim=dim
         self.hidden_dim=hidden_dim
@@ -106,9 +134,9 @@ class Qwen3MLP:
         self.w_down=w_down
 
     def __call__(self, x: mx.array) -> mx.array:
-        gate=silu(quantized_linear(x,self.w_gate))
-        up=quantized_linear(x,self.w_up)
-        return quantized_linear(gate*up,self.w_down)
+        gate=silu(_project(x,self.w_gate))
+        up=_project(x,self.w_up)
+        return _project(gate*up,self.w_down)
 
 
 class Qwen3TransformerBlock:
@@ -120,15 +148,15 @@ class Qwen3TransformerBlock:
         head_dim: int,
         intermediate_size: int,
         rms_norm_eps: float,
-        wq: QuantizedWeights,
-        wk: QuantizedWeights,
-        wv: QuantizedWeights,
-        wo: QuantizedWeights,
+        wq: ProjectionWeight,
+        wk: ProjectionWeight,
+        wv: ProjectionWeight,
+        wo: ProjectionWeight,
         q_norm: mx.array,
         k_norm: mx.array,
-        w_gate: QuantizedWeights,
-        w_up: QuantizedWeights,
-        w_down: QuantizedWeights,
+        w_gate: ProjectionWeight,
+        w_up: ProjectionWeight,
+        w_down: ProjectionWeight,
         w_input_layernorm: mx.array,
         w_post_attention_layernorm: mx.array,
         max_seq_len: int = 32768,
@@ -205,14 +233,18 @@ class Qwen3ModelWeek2:
         checkpoint: str = "quantized-matvec",
         use_mlx_quantized_linear: bool = False,
     ):
-        if checkpoint not in SIMDGROUP_MATVEC_BY_CHECKPOINT:
+        if checkpoint not in WEEK2_CHECKPOINT_FEATURES:
             raise ValueError(f"unknown Week 2 checkpoint {checkpoint!r}")
         self.checkpoint = checkpoint
+        features = WEEK2_CHECKPOINT_FEATURES[checkpoint]
 
-        def packed(layer):
+        def model_weight(layer):
+            if not features.quantized_weights:
+                return dequantize_linear(layer).astype(mx.bfloat16)
             return QuantizedWeights.from_mlx_layer(
                 layer,
-                use_simdgroup_matvec=SIMDGROUP_MATVEC_BY_CHECKPOINT[checkpoint],
+                use_simdgroup_matvec=features.simdgroup_matvec,
+                use_simdgroup_matmul=features.simdgroup_matmul,
                 use_mlx_quantized_linear=use_mlx_quantized_linear,
             )
 
@@ -221,10 +253,11 @@ class Qwen3ModelWeek2:
         self.vocab_size=mlx_model.args.vocab_size
         self.precision=mx.bfloat16
 
-        self.embedding=QuantizedEmbedding(
+        embedding_type = QuantizedEmbedding if features.quantized_weights else Embedding
+        self.embedding=embedding_type(
             vocab_size=self.vocab_size,
             embedding_dim=self.hidden_size,
-            weight=packed(mlx_model.model.embed_tokens),
+            weight=model_weight(mlx_model.model.embed_tokens),
         )
 
         self.layers_inner=[]
@@ -237,15 +270,15 @@ class Qwen3ModelWeek2:
                 head_dim=mlx_model.args.head_dim,
                 intermediate_size=mlx_model.args.intermediate_size,
                 rms_norm_eps=mlx_model.args.rms_norm_eps,
-                wq=packed(mlx_model.model.layers[i].self_attn.q_proj),
-                wk=packed(mlx_model.model.layers[i].self_attn.k_proj),
-                wv=packed(mlx_model.model.layers[i].self_attn.v_proj),
-                wo=packed(mlx_model.model.layers[i].self_attn.o_proj),
+                wq=model_weight(mlx_model.model.layers[i].self_attn.q_proj),
+                wk=model_weight(mlx_model.model.layers[i].self_attn.k_proj),
+                wv=model_weight(mlx_model.model.layers[i].self_attn.v_proj),
+                wo=model_weight(mlx_model.model.layers[i].self_attn.o_proj),
                 q_norm=mlx_model.model.layers[i].self_attn.q_norm.weight,
                 k_norm=mlx_model.model.layers[i].self_attn.k_norm.weight,
-                w_gate=packed(mlx_model.model.layers[i].mlp.gate_proj),
-                w_up=packed(mlx_model.model.layers[i].mlp.up_proj),
-                w_down=packed(mlx_model.model.layers[i].mlp.down_proj),
+                w_gate=model_weight(mlx_model.model.layers[i].mlp.gate_proj),
+                w_up=model_weight(mlx_model.model.layers[i].mlp.up_proj),
+                w_down=model_weight(mlx_model.model.layers[i].mlp.down_proj),
                 w_input_layernorm=mlx_model.model.layers[i].input_layernorm.weight,
                 w_post_attention_layernorm=mlx_model.model.layers[
                     i
@@ -266,7 +299,7 @@ class Qwen3ModelWeek2:
         if mlx_model.args.tie_word_embeddings:
             self.w_lm_head=None
         else:
-            self.w_lm_head=packed(mlx_model.lm_head)
+            self.w_lm_head=model_weight(mlx_model.lm_head)
 
         self.mlx_model=mlx_model
 
@@ -280,7 +313,10 @@ class Qwen3ModelWeek2:
         inputs: mx.array,
         offset: int,
         cache: list[TinyKvCache],
+        *, logits_to_keep: int | None = None,
     ) -> mx.array:
+        if logits_to_keep is not None and logits_to_keep <= 0:
+            raise ValueError("logits_to_keep must be positive")
         if len(cache) != self.num_hidden_layers:
             raise ValueError(f"expected {self.num_hidden_layers} per-layer caches")
         if isinstance(offset, int):
@@ -298,9 +334,11 @@ class Qwen3ModelWeek2:
         for layer,layer_cache in zip(self.layers_inner,cache):
             h=layer(h,offset,layer_cache,mask=mask)
 
+        if logits_to_keep is not None:
+            h = h[:, -logits_to_keep:, :]
         h=self.norm(h)
 
         if self.w_lm_head is not None:
-            return quantized_linear(h,self.w_lm_head)
+            return _project(h,self.w_lm_head)
 
         return self.embedding.as_linear(h)

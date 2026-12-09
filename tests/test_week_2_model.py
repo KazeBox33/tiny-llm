@@ -42,13 +42,13 @@ def models():
 
 
 @pytest.mark.parametrize("tied", [True, False])
-@pytest.mark.parametrize("checkpoint", ["packed-weights", "quantized-matvec"])
+@pytest.mark.parametrize("checkpoint", ["packed-weights", "quantized-matvec", "simd-matmul"])
 def test_checkpoint_routes_all_projections_and_matches_mlx(tied, checkpoint):
     reference = tiny_reference(tied=tied)
     model = Qwen3ModelWeek2(reference, checkpoint=checkpoint)
     control = Qwen3ModelWeek2(reference, checkpoint=checkpoint, use_mlx_quantized_linear=True)
-    cache, control_cache = (m.create_kv_cache(capacity=10) for m in (model, control))
-    for length, offset in [(9, 0), (1, 9)]:
+    cache, control_cache = (m.create_kv_cache(capacity=18) for m in (model, control))
+    for length, offset in [(8, 0), (9, 8), (1, 17)]:
         tokens = mx.arange(offset, offset + length, dtype=mx.int32)[None, :]
         with patch.object(tiny_llm_ext, "quantized_matmul", wraps=tiny_llm_ext.quantized_matmul) as op:
             actual = model(tokens, offset, cache)
@@ -57,7 +57,8 @@ def test_checkpoint_routes_all_projections_and_matches_mlx(tied, checkpoint):
             assert op.call_count == 7 * reference.args.num_hidden_layers + 1
             for call in op.call_args_list:
                 assert call.args[4].shape[0] == length
-                assert call.kwargs["use_simd"] is (checkpoint == "quantized-matvec" and length == 1)
+                expected_simd = checkpoint == "simd-matmul" or (checkpoint == "quantized-matvec" and length <= 8)
+                assert call.kwargs["use_simd"] is expected_simd
             op.reset_mock()
             expected = control(tokens, offset, control_cache)
             mx.eval(expected)
@@ -71,6 +72,18 @@ def test_checkpoint_routes_all_projections_and_matches_mlx(tied, checkpoint):
 def test_unknown_checkpoint_rejected():
     with pytest.raises(ValueError, match="unknown Week 2 checkpoint"):
         Qwen3ModelWeek2(None, checkpoint="typo")
+
+
+@pytest.mark.parametrize("checkpoint", ["kv-cache", "quantized-matvec", "simd-matmul"])
+def test_last_logits_keep_same_cache_and_last_row(checkpoint):
+    model = Qwen3ModelWeek2(tiny_reference(), checkpoint=checkpoint)
+    ids = mx.arange(10, dtype=mx.int32)[None, :]
+    cache = model.create_kv_cache()
+    last = model(ids, 0, cache, logits_to_keep=1)
+    full = model(ids, 0, model.create_kv_cache())
+    assert last.shape == (1, 1, model.vocab_size)
+    assert all(layer.offset == 10 for layer in cache)
+    assert mx.allclose(last, full[:, -1:], atol=0.05, rtol=0.05).item()
 
 
 @pytest.mark.parametrize("capacity", [None, 7], ids=["concat", "bounded"])

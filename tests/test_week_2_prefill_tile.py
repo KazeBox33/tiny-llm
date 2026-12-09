@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from extensions import tiny_llm_ext
-from tiny_llm.quantize import quantized_matmul_vanilla
+from tiny_llm.quantize import quantized_matmul, quantized_matmul_vanilla
 
 
 def bf16_bits(x):
@@ -54,7 +54,11 @@ def test_named_prefill_kernel(runner, m, n, k):
     w = expand(bf16_bits(w.reshape(k, n)))
     expected = np.einsum("mn,kn->mk", expand(x), w, optimize=False)
     np.testing.assert_array_equal(actual, bf16_bits(expected))
-    if m != 33:  # The scalar control does not round each reconstructed weight to BF16.
-        s, b, a = [mx.array(expand(t)).astype(mx.bfloat16) for t in (scales, biases, x)]
-        scalar = quantized_matmul_vanilla(s, b, 128, 4, a, mx.array(packed), True)
+    s, b, a = [mx.array(expand(t)).astype(mx.bfloat16) for t in (scales, biases, x)]
+    tiled = quantized_matmul(s, b, 128, 4, a, mx.array(packed), True, use_simdgroup=True)
+    np.testing.assert_array_equal(expand(actual), np.asarray(tiled.astype(mx.float32)))
+    scalar = quantized_matmul_vanilla(s, b, 128, 4, a, mx.array(packed), True)
+    if m == 33:  # A scalar fallback cannot reproduce this fixture's rounded tile.
+        assert np.any(expand(actual) != np.asarray(scalar.astype(mx.float32)))
+    else:
         np.testing.assert_array_equal(expand(actual), np.asarray(scalar.astype(mx.float32)))

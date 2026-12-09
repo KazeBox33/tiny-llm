@@ -55,10 +55,10 @@ week2_options = {}
 if args.week2_checkpoint is not None:
     if args.solution != "tiny_llm" or args.loader != "week2":
         parser.error("--week2-checkpoint requires --solution tiny_llm --loader week2")
-    from tiny_llm.qwen3_week2 import SIMDGROUP_MATVEC_BY_CHECKPOINT
+    from tiny_llm.qwen3_week2 import WEEK2_CHECKPOINTS
 
-    if args.week2_checkpoint not in SIMDGROUP_MATVEC_BY_CHECKPOINT:
-        parser.error(f"--week2-checkpoint must be one of {tuple(SIMDGROUP_MATVEC_BY_CHECKPOINT)}")
+    if args.week2_checkpoint not in WEEK2_CHECKPOINTS:
+        parser.error(f"--week2-checkpoint must be one of {WEEK2_CHECKPOINTS}")
     week2_options["checkpoint"] = args.week2_checkpoint
 generation_options = {}
 if args.max_tokens is not None:
