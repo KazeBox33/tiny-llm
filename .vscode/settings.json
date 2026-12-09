@@ -8,6 +8,7 @@
     ],
     "C_Cpp.intelliSenseEngine": "disabled",
     "files.associations": {
-        "*.metal": "metal"
+        "*.metal": "metal",
+        "**/src/extensions/src/cooperative_matrix.h": "metal"
     }
 }

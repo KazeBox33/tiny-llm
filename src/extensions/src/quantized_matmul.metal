@@ -140,6 +140,7 @@ template <typename T>
     float sums[4] = {};
 
     // Each pair of words is aligned to 16 inputs, so it cannot cross a G128 boundary.
+    // scale * Σ(x * q) + bias * Σx
     for (uint p = 2u * lane; p < words_per_row; p += 2u * 32) {
         device const T* x = a + size_t(row) * N + p * 8;
         float4 scaled_x[4];
@@ -188,7 +189,7 @@ template <typename T>
         tiny_llm::CooperativeTileLoader<T>::load(activation_tile, a, row0, M, N, start, tid);
         tiny_llm::CooperativeTileLoader<T>::unpack(weight_tile, packed, scales, biases,
                                                   col0, K, N, start, tid);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);  // 等待每个线程把自己部分的数据写好
         mma.add(activation_tile, weight_tile);
         // All four SIMD groups must finish reading before the next slice overwrites the tiles.
         threadgroup_barrier(mem_flags::mem_threadgroup);
