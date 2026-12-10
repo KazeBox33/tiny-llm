@@ -2,6 +2,7 @@ from .attention import *
 from .basics import *
 from .embedding import *
 from .layer_norm import *
+from .week2_kernels import FastRMSNorm
 from .positional_encoding import *
 from .quantize import *
 from .generate import *

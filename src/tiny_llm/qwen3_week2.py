@@ -4,6 +4,7 @@ import mlx.core as mx
 from .basics import linear, silu
 from .attention import scaled_dot_product_attention_grouped
 from .layer_norm import RMSNorm
+from .week2_kernels import FastRMSNorm
 from .positional_encoding import RoPE
 from typing import Any
 from .embedding import Embedding, QuantizedEmbedding
@@ -29,6 +30,9 @@ WEEK2_CHECKPOINT_FEATURES = {
     "quantized-matvec": Week2CheckpointFeatures(quantized_weights=True, simdgroup_matvec=True),
     "simd-matmul": Week2CheckpointFeatures(
         quantized_weights=True, simdgroup_matvec=True, simdgroup_matmul=True
+    ),
+    "rmsnorm": Week2CheckpointFeatures(
+        quantized_weights=True, simdgroup_matvec=True, simdgroup_matmul=True, fast_rms_norm=True
     ),
 }
 WEEK2_CHECKPOINTS = tuple(WEEK2_CHECKPOINT_FEATURES)
@@ -58,6 +62,7 @@ class Qwen3MultiHeadAttention:
         theta: int = 1000000,
         rms_norm_eps: float = 1e-5,
         use_flash_attention: bool = False,
+        norm_cls=RMSNorm,
     ):
         self.hidden_size=hidden_size
         self.num_heads=num_heads
@@ -70,8 +75,8 @@ class Qwen3MultiHeadAttention:
         self.wv=wv
         self.wo=wo
 
-        self.q_norm=RMSNorm(head_dim,q_norm,eps=rms_norm_eps)
-        self.k_norm=RMSNorm(head_dim,k_norm,eps=rms_norm_eps)
+        self.q_norm = norm_cls(head_dim, q_norm, eps=rms_norm_eps)
+        self.k_norm = norm_cls(head_dim, k_norm, eps=rms_norm_eps)
 
         self.rope=RoPE(head_dim,max_seq_len,theta,traditional=False)
         self.use_flash_attention=use_flash_attention
@@ -162,17 +167,18 @@ class Qwen3TransformerBlock:
         max_seq_len: int = 32768,
         theta: int = 1000000,
         use_flash_attention: bool = False,
+        norm_cls=RMSNorm,
     ):
         self.num_attention_heads=num_attention_heads
         self.hidden_size=hidden_size
 
-        self.input_layernorm=RMSNorm(
+        self.input_layernorm=norm_cls(
             hidden_size,
             w_input_layernorm,
             eps=rms_norm_eps,
         )
 
-        self.post_attention_layernorm=RMSNorm(
+        self.post_attention_layernorm=norm_cls(
             hidden_size,
             w_post_attention_layernorm,
             eps=rms_norm_eps
@@ -193,6 +199,7 @@ class Qwen3TransformerBlock:
             theta=theta,
             rms_norm_eps=rms_norm_eps,
             use_flash_attention=use_flash_attention,
+            norm_cls=norm_cls,
         )
 
         self.mlp = Qwen3MLP(
@@ -237,6 +244,7 @@ class Qwen3ModelWeek2:
             raise ValueError(f"unknown Week 2 checkpoint {checkpoint!r}")
         self.checkpoint = checkpoint
         features = WEEK2_CHECKPOINT_FEATURES[checkpoint]
+        norm_cls = FastRMSNorm if features.fast_rms_norm else RMSNorm
 
         def model_weight(layer):
             if not features.quantized_weights:
@@ -286,11 +294,12 @@ class Qwen3ModelWeek2:
                 max_seq_len=mlx_model.args.max_position_embeddings,
                 theta=mlx_model.args.rope_theta,
                 use_flash_attention=enable_flash_attn,
+                norm_cls=norm_cls,
             )
 
             self.layers_inner.append(layer)
 
-        self.norm=RMSNorm(
+        self.norm=norm_cls(
             self.hidden_size,
             weight=mlx_model.model.norm.weight,
             eps=mlx_model.args.rms_norm_eps ,
