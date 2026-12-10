@@ -15,9 +15,12 @@ This folder contains notes written during the Qwen3 inference learning and optim
 
 ## Raw Benchmark Outputs
 
-Raw benchmark outputs are kept in the repository-level `benchmarks/` folder.
+Raw benchmark outputs are kept locally in the repository-level `benchmarks/` folder.
 
 That split is intentional:
 
 - `project-notes/benchmarks/` contains written reports.
 - `benchmarks/` contains generated JSON / text benchmark artifacts.
+
+Both directories are ignored by Git. Commit the benchmark scripts and tests, not
+the run outputs or reports; share experiment results in the Feishu notes.
