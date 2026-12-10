@@ -1,5 +1,7 @@
 import mlx.core as mx
 
+from extensions import tiny_llm_ext
+
 
 _NO_ATTENTION_MASK = mx.zeros((1,), dtype=mx.float32)
 DENSE_PREFILL_MIN_QUERY = 9
@@ -16,7 +18,13 @@ class FastRMSNorm:
         }
 
     def __call__(self, x: mx.array) -> mx.array:
-        pass
+        if x.ndim == 0 or x.shape[-1] != self.dim:
+            raise ValueError(f"FastRMSNorm expects a final dimension of {self.dim}")
+        out = tiny_llm_ext.rms_norm(x, self.weight.astype(x.dtype), self.eps)
+        # MLX is lazy: these count requested paths, not completed GPU launches.
+        path = "register_cached" if self.dim <= 4096 else "fixed_width_fallback"
+        self.dispatch_counts[path] += 1
+        return out
 
 
 class FastRoPE:

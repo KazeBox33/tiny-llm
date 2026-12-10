@@ -74,6 +74,30 @@ def test_unknown_checkpoint_rejected():
         Qwen3ModelWeek2(None, checkpoint="typo")
 
 
+def test_rmsnorm_checkpoint_replaces_every_norm_only_on_request():
+    from tiny_llm import FastRMSNorm, RMSNorm
+
+    reference = tiny_reference()
+    control = Qwen3ModelWeek2(reference, checkpoint="simd-matmul")
+    fused = Qwen3ModelWeek2(reference, checkpoint="rmsnorm")
+
+    def norms(model):
+        for block in model.layers_inner:
+            yield from (block.input_layernorm, block.self_attn.q_norm, block.self_attn.k_norm,
+                        block.post_attention_layernorm)
+        yield model.norm
+
+    assert all(type(n) is RMSNorm for n in norms(control))
+    assert all(type(n) is FastRMSNorm for n in norms(fused))
+    cache, control_cache = fused.create_kv_cache(), control.create_kv_cache()
+    for step, (length, offset) in enumerate(((10, 0), (1, 10)), start=1):
+        tokens = mx.arange(offset, offset + length)[None, :]
+        actual = fused(tokens, offset, cache, logits_to_keep=1)
+        expected = control(tokens, offset, control_cache, logits_to_keep=1)
+        assert mx.allclose(actual, expected, atol=0.05, rtol=0.05).item()
+        assert all(n.dispatch_counts["register_cached"] == step for n in norms(fused))
+
+
 @pytest.mark.parametrize("checkpoint", ["kv-cache", "quantized-matvec", "simd-matmul"])
 def test_last_logits_keep_same_cache_and_last_row(checkpoint):
     model = Qwen3ModelWeek2(tiny_reference(), checkpoint=checkpoint)

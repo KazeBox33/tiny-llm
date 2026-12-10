@@ -12,6 +12,19 @@ namespace tiny_llm_ext {
 
 void load_library(mx::Device d, const char *path);
 
+mx::array rms_norm(const mx::array& x, const mx::array& weight, float eps, mx::StreamOrDevice s = {});
+
+class Week2RMSNorm : public mx::Primitive {
+public:
+    Week2RMSNorm(mx::Stream stream, float eps) : mx::Primitive(stream), eps_(eps) {}
+    void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override;
+    void eval_gpu(const std::vector<mx::array>&, std::vector<mx::array>&) override;
+    const char* name() const override { return "Week2RMSNorm"; }
+
+private:
+    float eps_;
+};
+
 mx::array quantized_matmul(
     const mx::array &scales,
     const mx::array &biases,
