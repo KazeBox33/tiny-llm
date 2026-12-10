@@ -175,3 +175,9 @@ cython_debug/
 
 *.dylib
 *.metallib
+
+# Local measurement outputs. Keep benchmark runners and tests in source control.
+/benchmarks/
+/project-notes/benchmarks/
+/week[0-9]*-day[0-9]*-*.json
+*.gputrace
