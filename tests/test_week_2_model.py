@@ -98,6 +98,29 @@ def test_rmsnorm_checkpoint_replaces_every_norm_only_on_request():
         assert all(n.dispatch_counts["register_cached"] == step for n in norms(fused))
 
 
+def test_rope_checkpoint_reuses_one_offset_vector_for_every_q_and_k():
+    from tiny_llm import FastRMSNorm, FastRoPE, RoPE
+
+    reference = tiny_reference()
+    control = Qwen3ModelWeek2(reference, checkpoint="rmsnorm")
+    fused = Qwen3ModelWeek2(reference, checkpoint="rope")
+    assert all(isinstance(b.self_attn.rope, RoPE) for b in control.layers_inner)
+    assert all(isinstance(b.self_attn.rope, FastRoPE) for b in fused.layers_inner)
+    assert all(isinstance(b.self_attn.q_norm, FastRMSNorm) for b in fused.layers_inner)
+    cache, control_cache = fused.create_kv_cache(), control.create_kv_cache()
+    for length, offset in [(10, 0), (1, 10)]:
+        tokens = mx.arange(offset, offset + length)[None, :]
+        expected = control(tokens, offset, control_cache)
+        with patch.object(tiny_llm_ext, "rope", wraps=tiny_llm_ext.rope) as op:
+            actual = fused(tokens, offset, cache)
+            assert mx.allclose(actual, expected, atol=0.05, rtol=0.05).item()
+        assert [call.args[0].shape[2] for call in op.call_args_list] == [4, 2] * len(cache)
+        positions = op.call_args_list[0].args[1]
+        assert positions.dtype == mx.int32 and positions.tolist() == [offset]
+        assert all(call.args[1] is positions for call in op.call_args_list)
+        assert all(layer.offset == offset + length for layer in cache)
+
+
 @pytest.mark.parametrize("checkpoint", ["kv-cache", "quantized-matvec", "simd-matmul"])
 def test_last_logits_keep_same_cache_and_last_row(checkpoint):
     model = Qwen3ModelWeek2(tiny_reference(), checkpoint=checkpoint)

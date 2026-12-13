@@ -25,6 +25,23 @@ private:
     float eps_;
 };
 
+mx::array rope(const mx::array& x, const mx::array& offsets, int dims, float base,
+               bool traditional, mx::StreamOrDevice s = {});
+
+class Week2RoPE : public mx::Primitive {
+public:
+    Week2RoPE(mx::Stream stream, int dims, float base, bool traditional)
+        : mx::Primitive(stream), dims_(dims), base_(base), traditional_(traditional) {}
+    void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override;
+    void eval_gpu(const std::vector<mx::array>&, std::vector<mx::array>&) override;
+    const char* name() const override { return "Week2RoPE"; }
+
+private:
+    int dims_;
+    float base_;
+    bool traditional_;
+};
+
 mx::array quantized_matmul(
     const mx::array &scales,
     const mx::array &biases,

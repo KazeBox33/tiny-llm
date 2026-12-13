@@ -63,3 +63,29 @@ instantiate_kernel("week2_rms_norm_register_cached_f32", week2_rms_norm_register
 instantiate_kernel("week2_rms_norm_bf16", week2_rms_norm, bfloat16_t);
 instantiate_kernel("week2_rms_norm_f16", week2_rms_norm, half);
 instantiate_kernel("week2_rms_norm_f32", week2_rms_norm, float);
+
+template <typename T>
+[[kernel]] void week2_rope(
+    device const T* x [[buffer(0)]], device const int* offsets [[buffer(1)]], device T* out [[buffer(2)]],
+    constant uint& length [[buffer(3)]], constant uint& heads [[buffer(4)]], constant uint& pairs [[buffer(5)]],
+    constant float& exponent_step [[buffer(6)]], constant uint& traditional [[buffer(7)]],
+    uint3 gid [[thread_position_in_grid]]) {
+    const uint pair = gid.x, first_head = 4 * gid.y, token = gid.z;
+    const uint batch = token / length, pos = token % length;
+    const float angle = (float(offsets[batch]) + float(pos)) * fast::exp2(float(pair) * exponent_step);
+    const float c = fast::cos(angle), s = fast::sin(angle);
+
+    // Qwen3 pairs the two halves of a head; traditional RoPE pairs neighbors.
+    const uint real = traditional ? 2 * pair : pair;
+    const uint imag = real + (traditional ? 1 : pairs);
+    for (uint h = first_head; h < min(first_head + 4, heads); ++h) {
+        const size_t start = (size_t(token) * heads + h) * (2 * pairs);
+        const float a = float(x[start + real]), b = float(x[start + imag]);
+        out[start + real] = T(a * c - b * s);
+        out[start + imag] = T(b * c + a * s);
+    }
+}
+
+instantiate_kernel("week2_rope_bf16", week2_rope, bfloat16_t);
+instantiate_kernel("week2_rope_f16", week2_rope, half);
+instantiate_kernel("week2_rope_f32", week2_rope, float);

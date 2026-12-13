@@ -28,17 +28,34 @@ class FastRMSNorm:
 
 
 class FastRoPE:
-    def __init__(
-        self,
-        dims: int,
-        seq_len: int,
-        base: int = 10000,
-        traditional: bool = False,
-    ):
-        pass
+    def __init__(self, dims: int, seq_len: int, base: int = 10000, traditional: bool = False):
+        if dims <= 0 or dims % 2:
+            raise ValueError("FastRoPE requires a positive even head dimension")
+        self.dims = dims
+        self.seq_len = seq_len
+        self.base = base
+        self.traditional = traditional
+
+    @staticmethod
+    def prepare_offsets(offset: int | list[int] | mx.array, batch_size: int) -> mx.array:
+        if isinstance(offset, int):
+            return mx.array([offset] * batch_size, dtype=mx.int32)
+        if not isinstance(offset, mx.array):
+            offset = mx.array(offset)
+        if not mx.issubdtype(offset.dtype, mx.integer):
+            raise ValueError("FastRoPE offsets must be integers")
+        if offset.ndim == 0:
+            offset = mx.broadcast_to(offset, (batch_size,))
+        if offset.shape != (batch_size,):
+            raise ValueError("FastRoPE needs one offset per batch row")
+        return mx.contiguous(offset.astype(mx.int32))
 
     def __call__(self, x: mx.array, offset: int | list[int] | mx.array = 0) -> mx.array:
-        pass
+        if x.ndim != 4 or x.shape[-1] != self.dims:
+            raise ValueError(f"FastRoPE expects [B, L, H, {self.dims}]")
+        if not isinstance(offset, mx.array) or offset.ndim == 0 or offset.dtype != mx.int32:
+            offset = self.prepare_offsets(offset, x.shape[0])
+        return tiny_llm_ext.rope(x, offset, self.dims, self.base, self.traditional)
 
 
 def swiglu(gate: mx.array, up: mx.array) -> mx.array:
