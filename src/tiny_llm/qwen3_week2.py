@@ -4,7 +4,7 @@ import mlx.core as mx
 from .basics import linear, silu
 from .attention import scaled_dot_product_attention_grouped
 from .layer_norm import RMSNorm
-from .week2_kernels import FastRMSNorm
+from .week2_kernels import FastRMSNorm, FastRoPE
 from .positional_encoding import RoPE
 from typing import Any
 from .embedding import Embedding, QuantizedEmbedding
@@ -33,6 +33,9 @@ WEEK2_CHECKPOINT_FEATURES = {
     ),
     "rmsnorm": Week2CheckpointFeatures(
         quantized_weights=True, simdgroup_matvec=True, simdgroup_matmul=True, fast_rms_norm=True
+    ),
+    "rope": Week2CheckpointFeatures(
+        quantized_weights=True, simdgroup_matvec=True, simdgroup_matmul=True, fast_rms_norm=True, fast_rope=True
     ),
 }
 WEEK2_CHECKPOINTS = tuple(WEEK2_CHECKPOINT_FEATURES)
@@ -63,6 +66,7 @@ class Qwen3MultiHeadAttention:
         rms_norm_eps: float = 1e-5,
         use_flash_attention: bool = False,
         norm_cls=RMSNorm,
+        rope_cls=RoPE,
     ):
         self.hidden_size=hidden_size
         self.num_heads=num_heads
@@ -78,13 +82,13 @@ class Qwen3MultiHeadAttention:
         self.q_norm = norm_cls(head_dim, q_norm, eps=rms_norm_eps)
         self.k_norm = norm_cls(head_dim, k_norm, eps=rms_norm_eps)
 
-        self.rope=RoPE(head_dim,max_seq_len,theta,traditional=False)
+        self.rope = rope_cls(head_dim, max_seq_len, theta, traditional=False)
         self.use_flash_attention=use_flash_attention
 
     def __call__(
         self,
         x: mx.array,
-        offsets: list[int],
+        offsets: int | list[int] | mx.array,
         cache: TinyKvCache,
         mask: mx.array | str | None = None,
     ) -> mx.array:
@@ -97,10 +101,11 @@ class Qwen3MultiHeadAttention:
         q=self.q_norm(q)
         k=self.k_norm(k)
 
-        if isinstance(offsets,int): #单条输入
-            offsets=slice(offsets,offsets+L)
-        else:   #batch里多条请求
-            offsets=[slice(i,i+L) for i in offsets]
+        if isinstance(self.rope, RoPE):
+            if isinstance(offsets, int):
+                offsets = slice(offsets, offsets + L)
+            else:
+                offsets = [slice(i, i + L) for i in offsets]
 
         q=self.rope(q,offsets)
         k=self.rope(k,offsets)
@@ -168,6 +173,7 @@ class Qwen3TransformerBlock:
         theta: int = 1000000,
         use_flash_attention: bool = False,
         norm_cls=RMSNorm,
+        rope_cls=RoPE,
     ):
         self.num_attention_heads=num_attention_heads
         self.hidden_size=hidden_size
@@ -200,6 +206,7 @@ class Qwen3TransformerBlock:
             rms_norm_eps=rms_norm_eps,
             use_flash_attention=use_flash_attention,
             norm_cls=norm_cls,
+            rope_cls=rope_cls,
         )
 
         self.mlp = Qwen3MLP(
@@ -213,7 +220,7 @@ class Qwen3TransformerBlock:
     def __call__(
         self,
         x: mx.array,
-        offset: int,
+        offset: int | list[int] | mx.array,
         cache: TinyKvCache,
         mask: mx.array | str | None = None,
     ) -> mx.array:
@@ -245,6 +252,7 @@ class Qwen3ModelWeek2:
         self.checkpoint = checkpoint
         features = WEEK2_CHECKPOINT_FEATURES[checkpoint]
         norm_cls = FastRMSNorm if features.fast_rms_norm else RMSNorm
+        self.fast_rope = features.fast_rope
 
         def model_weight(layer):
             if not features.quantized_weights:
@@ -295,6 +303,7 @@ class Qwen3ModelWeek2:
                 theta=mlx_model.args.rope_theta,
                 use_flash_attention=enable_flash_attn,
                 norm_cls=norm_cls,
+                rope_cls=FastRoPE if self.fast_rope else RoPE,
             )
 
             self.layers_inner.append(layer)
@@ -320,7 +329,7 @@ class Qwen3ModelWeek2:
     def __call__(
         self,
         inputs: mx.array,
-        offset: int,
+        offset: int | list[int] | mx.array,
         cache: list[TinyKvCache],
         *, logits_to_keep: int | None = None,
     ) -> mx.array:
@@ -339,6 +348,9 @@ class Qwen3ModelWeek2:
         h=self.embedding(inputs)
 
         mask="causal" if inputs.shape[-1]>1 else None
+
+        if self.fast_rope:
+            offset = FastRoPE.prepare_offsets(offset, inputs.shape[0])
 
         for layer,layer_cache in zip(self.layers_inner,cache):
             h=layer(h,offset,layer_cache,mask=mask)
