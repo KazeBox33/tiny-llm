@@ -37,7 +37,7 @@ void Week2RMSNorm::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx
     const bool cached = dim <= 4096;
     const unsigned simd_width = 32;
     const unsigned needed_threads = (dim + 3) / 4;
-    const unsigned groups = cached ? (needed_threads + simd_width - 1) / simd_width : 8;
+    const unsigned groups = cached ? (needed_threads + simd_width - 1) / simd_width : 8; // 不cache就用 固定用 256 个线程处理一行
     const unsigned threads = groups * simd_width;
     const char* dtype = out.dtype() == mx::bfloat16 ? "bf16" : out.dtype() == mx::float16 ? "f16" : "f32";
     std::string name = cached ? "week2_rms_norm_register_cached_" : "week2_rms_norm_";
@@ -55,7 +55,7 @@ void Week2RMSNorm::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx
     encoder.set_bytes(eps_, 4);
     // One sum per SIMD group; Metal requires 16-byte aligned allocation sizes.
     const size_t bytes = groups * sizeof(float);
-    encoder.set_threadgroup_memory_length((bytes + 15) / 16 * 16, 0);
+    encoder.set_threadgroup_memory_length((bytes + 15) / 16 * 16, 0); // 16字节对齐
     encoder.dispatch_threadgroups(MTL::Size(out.size() / dim, 1, 1), MTL::Size(threads, 1, 1));
 #else
     throw std::runtime_error("rms_norm: Metal backend required");
