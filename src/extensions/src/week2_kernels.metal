@@ -67,7 +67,7 @@ instantiate_kernel("week2_rms_norm_f32", week2_rms_norm, float);
 template <typename T>
 [[kernel]] void week2_rope(
     device const T* x [[buffer(0)]], device const int* offsets [[buffer(1)]], device T* out [[buffer(2)]],
-    constant uint& length [[buffer(3)]], constant uint& heads [[buffer(4)]], constant uint& pairs [[buffer(5)]],
+    constant uint& length [[buffer(3)]], constant uint& heads [[buffer(4)]], constant uint& pairs [[buffer(5)]], // 进来的格式可以看成这个 (1,128,16,128) (B,L,H,D)
     constant float& exponent_step [[buffer(6)]], constant uint& traditional [[buffer(7)]],
     uint3 gid [[thread_position_in_grid]]) {
     const uint pair = gid.x, first_head = 4 * gid.y, token = gid.z;
@@ -79,7 +79,7 @@ template <typename T>
     const uint real = traditional ? 2 * pair : pair;
     const uint imag = real + (traditional ? 1 : pairs);
     for (uint h = first_head; h < min(first_head + 4, heads); ++h) {
-        const size_t start = (size_t(token) * heads + h) * (2 * pairs);
+        const size_t start = (size_t(token) * heads + h) * (2 * pairs); // 2*pair 相当于是dim
         const float a = float(x[start + real]), b = float(x[start + imag]);
         out[start + real] = T(a * c - b * s);
         out[start + imag] = T(b * c + a * s);
