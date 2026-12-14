@@ -165,7 +165,7 @@ def quantized_linear(  # 4bit  bf16
 
     rows = prod(x.shape[:-1])
     args = (w.scales, w.biases, w.group_size, w.bits, x, w.weight)
-    if rows <= 8 and w.use_simdgroup_matvec:
+    if rows <= 8 and w.use_simdgroup_matvec: # 根据行数选择开关
         output = quantized_matvec_custom(*args, transpose_b=True)
     else:
         output = quantized_matmul(
