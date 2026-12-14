@@ -50,3 +50,8 @@ class FastRoPE:
         if not isinstance(offset, mx.array) or offset.ndim == 0 or offset.dtype != mx.int32:
             offset = self.prepare_offsets(offset, x.shape[0])
         return tiny_llm_ext.rope(x, offset, self.dims, self.base, self.traditional)
+
+
+def swiglu(gate: mx.array, up: mx.array) -> mx.array:
+    """Fuse SiLU(gate) and the elementwise product with up."""
+    return tiny_llm_ext.swiglu(gate, up)

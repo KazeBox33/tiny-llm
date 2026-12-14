@@ -4,7 +4,7 @@ import mlx.core as mx
 from .basics import linear, silu
 from .attention import scaled_dot_product_attention_grouped
 from .layer_norm import RMSNorm
-from .week2_kernels import FastRMSNorm, FastRoPE
+from .week2_kernels import FastRMSNorm, FastRoPE, swiglu
 from .positional_encoding import RoPE
 from typing import Any
 from .embedding import Embedding, QuantizedEmbedding
@@ -36,6 +36,10 @@ WEEK2_CHECKPOINT_FEATURES = {
     ),
     "rope": Week2CheckpointFeatures(
         quantized_weights=True, simdgroup_matvec=True, simdgroup_matmul=True, fast_rms_norm=True, fast_rope=True
+    ),
+    "swiglu": Week2CheckpointFeatures(
+        quantized_weights=True, simdgroup_matvec=True, simdgroup_matmul=True,
+        fast_rms_norm=True, fast_rope=True, fast_swiglu=True,
     ),
 }
 WEEK2_CHECKPOINTS = tuple(WEEK2_CHECKPOINT_FEATURES)
@@ -136,17 +140,20 @@ class Qwen3MLP:
         w_gate: ProjectionWeight,
         w_up: ProjectionWeight,
         w_down: ProjectionWeight,
+        fast_swiglu: bool = False,
     ):
         self.dim=dim
         self.hidden_dim=hidden_dim
         self.w_gate=w_gate
         self.w_up=w_up
         self.w_down=w_down
+        self.fast_swiglu = fast_swiglu
 
     def __call__(self, x: mx.array) -> mx.array:
-        gate=silu(_project(x,self.w_gate))
-        up=_project(x,self.w_up)
-        return _project(gate*up,self.w_down)
+        gate = _project(x, self.w_gate)
+        up = _project(x, self.w_up)
+        hidden = swiglu(gate, up) if self.fast_swiglu else silu(gate) * up
+        return _project(hidden, self.w_down)
 
 
 class Qwen3TransformerBlock:
@@ -174,6 +181,7 @@ class Qwen3TransformerBlock:
         use_flash_attention: bool = False,
         norm_cls=RMSNorm,
         rope_cls=RoPE,
+        fast_swiglu: bool = False,
     ):
         self.num_attention_heads=num_attention_heads
         self.hidden_size=hidden_size
@@ -215,6 +223,7 @@ class Qwen3TransformerBlock:
             w_gate=w_gate,
             w_up=w_up,
             w_down=w_down,
+            fast_swiglu=fast_swiglu,
         )
 
     def __call__(
@@ -304,6 +313,7 @@ class Qwen3ModelWeek2:
                 use_flash_attention=enable_flash_attn,
                 norm_cls=norm_cls,
                 rope_cls=FastRoPE if self.fast_rope else RoPE,
+                fast_swiglu=features.fast_swiglu,
             )
 
             self.layers_inner.append(layer)
