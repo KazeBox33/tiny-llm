@@ -89,3 +89,16 @@ template <typename T>
 instantiate_kernel("week2_rope_bf16", week2_rope, bfloat16_t);
 instantiate_kernel("week2_rope_f16", week2_rope, half);
 instantiate_kernel("week2_rope_f32", week2_rope, float);
+
+template <typename T>
+[[kernel]] void week2_swiglu(
+    device const T* gate [[buffer(0)]], device const T* up [[buffer(1)]],
+    device T* out [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    const float g = float(gate[i]);
+    const float silu = g / (1.0f + fast::exp(-g));
+    out[i] = T(silu * float(up[i]));
+}
+
+instantiate_kernel("week2_swiglu_bf16", week2_swiglu, bfloat16_t);
+instantiate_kernel("week2_swiglu_f16", week2_swiglu, half);
+instantiate_kernel("week2_swiglu_f32", week2_swiglu, float);

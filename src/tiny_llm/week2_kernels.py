@@ -59,7 +59,8 @@ class FastRoPE:
 
 
 def swiglu(gate: mx.array, up: mx.array) -> mx.array:
-    pass
+    """Fuse SiLU(gate) and the elementwise product with up."""
+    return tiny_llm_ext.swiglu(gate, up)
 
 
 def scaled_dot_product_attention(

@@ -121,6 +121,30 @@ def test_rope_checkpoint_reuses_one_offset_vector_for_every_q_and_k():
         assert all(layer.offset == offset + length for layer in cache)
 
 
+def test_swiglu_checkpoint_fuses_each_mlp_only_when_selected():
+    from tiny_llm import FastRMSNorm, FastRoPE
+
+    reference = tiny_reference()
+    control = Qwen3ModelWeek2(reference, checkpoint="rope")
+    fused = Qwen3ModelWeek2(reference, checkpoint="swiglu")
+    assert all(isinstance(b.self_attn.rope, FastRoPE) for b in fused.layers_inner)
+    assert all(isinstance(b.post_attention_layernorm, FastRMSNorm) for b in fused.layers_inner)
+    cache, control_cache = fused.create_kv_cache(), control.create_kv_cache()
+    for length, offset in [(10, 0), (1, 10)]:
+        tokens = mx.arange(offset, offset + length)[None, :]
+        with patch.object(tiny_llm_ext, "swiglu", wraps=tiny_llm_ext.swiglu) as op:
+            expected = control(tokens, offset, control_cache)
+            op.assert_not_called()
+            actual = fused(tokens, offset, cache)
+            assert op.call_count == len(cache)
+            for call in op.call_args_list:
+                gate, up = call.args
+                assert gate.shape == up.shape == (1, length, reference.args.intermediate_size)
+                assert gate.dtype == up.dtype == mx.bfloat16
+        assert mx.allclose(actual, expected, atol=0.05, rtol=0.05).item()
+        assert all(layer.offset == offset + length for layer in cache)
+
+
 @pytest.mark.parametrize("checkpoint", ["kv-cache", "quantized-matvec", "simd-matmul"])
 def test_last_logits_keep_same_cache_and_last_row(checkpoint):
     model = Qwen3ModelWeek2(tiny_reference(), checkpoint=checkpoint)

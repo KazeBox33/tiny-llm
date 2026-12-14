@@ -120,4 +120,43 @@ void Week2RoPE::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::a
 #endif
 }
 
+mx::array swiglu(const mx::array& gate, const mx::array& up, mx::StreamOrDevice s) {
+    if (gate.shape() != up.shape()) {
+        throw std::invalid_argument("swiglu: gate and up must have the same shape");
+    }
+    if (gate.dtype() != up.dtype() ||
+        (gate.dtype() != mx::bfloat16 && gate.dtype() != mx::float16 && gate.dtype() != mx::float32)) {
+        throw std::invalid_argument("swiglu: gate and up must have the same BF16, FP16 or FP32 dtype");
+    }
+    auto stream = mx::to_stream(s);
+    return mx::array(gate.shape(), gate.dtype(), std::make_shared<Week2SwiGLU>(stream),
+                     {mx::contiguous(gate, false, stream), mx::contiguous(up, false, stream)});
+}
+
+void Week2SwiGLU::eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) {
+    throw std::runtime_error("swiglu: this extension is GPU-only");
+}
+
+void Week2SwiGLU::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) {
+#ifdef _METAL_
+    auto& out = outputs[0];
+    out.set_data(mx::allocator::malloc(out.nbytes()));
+    if (!out.size()) return;
+
+    const char* dtype = out.dtype() == mx::bfloat16 ? "bf16" : out.dtype() == mx::float16 ? "f16" : "f32";
+    auto& device = mx::metal::device(stream().device);
+    auto kernel = device.get_kernel(std::string("week2_swiglu_") + dtype, device.get_library("tiny_llm_ext"));
+    auto& encoder = device.get_command_encoder(stream().index);
+    encoder.set_compute_pipeline_state(kernel);
+    encoder.set_input_array(inputs[0], 0);
+    encoder.set_input_array(inputs[1], 1);
+    encoder.set_output_array(out, 2);
+    // Only matching feature indices interact, so a flat grid covers every shape.
+    const size_t threads = std::min<size_t>(out.size(), 256);
+    encoder.dispatch_threads(MTL::Size(out.size(), 1, 1), MTL::Size(threads, 1, 1));
+#else
+    throw std::runtime_error("swiglu: Metal backend required");
+#endif
+}
+
 }  // namespace tiny_llm_ext

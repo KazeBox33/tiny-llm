@@ -42,6 +42,16 @@ private:
     bool traditional_;
 };
 
+mx::array swiglu(const mx::array& gate, const mx::array& up, mx::StreamOrDevice s = {});
+
+class Week2SwiGLU : public mx::Primitive {
+public:
+    explicit Week2SwiGLU(mx::Stream stream) : mx::Primitive(stream) {}
+    void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override;
+    void eval_gpu(const std::vector<mx::array>&, std::vector<mx::array>&) override;
+    const char* name() const override { return "Week2SwiGLU"; }
+};
+
 mx::array quantized_matmul(
     const mx::array &scales,
     const mx::array &biases,
