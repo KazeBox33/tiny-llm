@@ -84,22 +84,24 @@ def decode_attention_custom(
     # name on the readable path for Week 3 callers.
     return scaled_dot_product_attention(query, key, value, scale, mask)
 
-
 def _prepare_dense_attention_inputs(
     query: mx.array,
     key: mx.array,
     value: mx.array,
     mask: mx.array | str | None,
 ) -> tuple[mx.array, mx.array, mx.array, mx.array, bool, bool]:
-    """Validate and flatten grouped-query inputs for the Day 5 native seam."""
+    """Validate and flatten grouped-query inputs for the tiled prefill kernel."""
     if query.ndim != 4 or key.ndim != 4 or value.ndim != 4:
         raise ValueError("dense attention expects [B,H,L,D] query, key, and value")
     batch_size, num_heads, query_length, head_dim = query.shape
     key_batch_size, num_kv_heads, context_length, key_head_dim = key.shape
     if batch_size != key_batch_size or key.shape != value.shape:
         raise ValueError("query, key, and value batch dimensions must match")
-    if head_dim != key_head_dim or num_heads % num_kv_heads != 0:
+    if min(num_heads, num_kv_heads, context_length) < 1 or head_dim != key_head_dim or num_heads % num_kv_heads != 0:
         raise ValueError("incompatible grouped-query attention shapes")
+    if mask is not None and not isinstance(mask, (str, mx.array)):
+        raise ValueError("expected a causal or additive attention mask")
+>>>>>>> fa43164 (Implement Week 2 Day 6 tiled BF16 prefill attention with online softmax)
     if isinstance(mask, str) and mask != "causal":
         raise ValueError(f"unsupported attention mask: {mask}")
 
@@ -141,7 +143,7 @@ def dense_prefill_attention_mma(
     expected_shape = query.shape
     _, num_heads, query_length, head_dim = query.shape
     num_kv_heads = key.shape[1]
-    if query.dtype != mx.bfloat16 or head_dim != 128:
+    if any(x.dtype != mx.bfloat16 for x in (query, key, value)) or head_dim != 128:
         raise ValueError("tiled dense prefill requires BF16 query/key/value with D=128")
     if query_length < DENSE_PREFILL_MIN_QUERY:
         raise ValueError(f"tiled dense prefill requires L >= {DENSE_PREFILL_MIN_QUERY}")
