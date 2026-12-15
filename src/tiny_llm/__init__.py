@@ -2,7 +2,7 @@ from .attention import *
 from .basics import *
 from .embedding import *
 from .layer_norm import *
-from .week2_kernels import FastRMSNorm, FastRoPE, swiglu
+from .week2_kernels import FastRMSNorm, FastRoPE, dense_prefill_attention_mma, swiglu
 from .positional_encoding import *
 from .quantize import *
 from .generate import *
