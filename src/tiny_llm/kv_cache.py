@@ -136,6 +136,11 @@ class TinyKvFullCache(TinyKvCache):
         self.growth_copy_bytes += copied_bytes
         return key,value,self.offset,mask
 
+    def release(self):
+        """Drop the request's K/V storage, even when capacity is reserved."""
+        self.key_values = None
+        self.offset = 0
+
     def reset(self):
         """清空有效历史；容量模式保留存储，累计计数保持不变。"""
         self.offset = 0

@@ -201,8 +201,8 @@ def test_rewind_overwrites_the_discarded_suffix(device, capacity):
 
 @pytest.mark.parametrize("device", [mx.cpu, mx.gpu], ids=["cpu", "gpu"])
 @pytest.mark.parametrize("capacity", [None, 8], ids=["concat", "bounded"])
-@pytest.mark.parametrize("operation", ["reset", "rewind_all"])
-def test_reset_and_full_rewind_keep_lifetime_counters(device, capacity, operation):
+@pytest.mark.parametrize("operation", ["reset", "rewind_all", "release"])
+def test_cache_cleanup_keeps_lifetime_counters(device, capacity, operation):
     with mx.stream(device):
         cache = TinyKvFullCache(capacity=capacity)
         key = mx.arange(12, dtype=mx.float32).reshape(1, 1, 6, 2)
@@ -214,11 +214,13 @@ def test_reset_and_full_rewind_keep_lifetime_counters(device, capacity, operatio
 
         if operation == "reset":
             cache.reset()
+        elif operation == "release":
+            cache.release()
         else:
             cache.rewind(6)
         assert cache.offset == 0
         assert _movement_counts(cache) == previous_counts
-        if capacity is None:
+        if capacity is None or operation == "release":
             assert cache.key_values is None
         else:
             assert cache.key_values is previous_storage
