@@ -12,8 +12,8 @@ from tiny_llm.qwen3_week2 import Qwen3ModelWeek2
 from extensions import tiny_llm_ext
 
 
-def tiny_reference(*, tied=True):
-    mx.random.seed(7)
+def tiny_reference(*, tied=True, seed=7):
+    mx.random.seed(seed)
     args = ModelArgs(
         model_type="qwen3",
         hidden_size=128,
@@ -143,6 +143,43 @@ def test_swiglu_checkpoint_fuses_each_mlp_only_when_selected():
                 assert gate.dtype == up.dtype == mx.bfloat16
         assert mx.allclose(actual, expected, atol=0.05, rtol=0.05).item()
         assert all(layer.offset == offset + length for layer in cache)
+
+
+@pytest.mark.parametrize("seed", [0, 4])
+def test_day5_cumulative_routes_and_logits(seed):
+    reference = tiny_reference(seed=seed)
+    layers = reference.args.num_hidden_layers
+    # Four norms and two rotary calls per layer, plus one final norm per forward.
+    norms = 4 * layers + 1
+    routes = {
+        "simd-matmul": (0, 0, 0),
+        "rmsnorm": (norms, 0, 0),
+        "rope": (norms, 2 * layers, 0),
+        "swiglu": (norms, 2 * layers, layers),
+    }
+    previous = {}
+    for checkpoint, expected_calls in routes.items():
+        model = Qwen3ModelWeek2(reference, checkpoint=checkpoint)
+        cache = model.create_kv_cache(capacity=11)
+        for offset, length in ((0, 10), (10, 1)):
+            tokens = mx.arange(offset + 1, offset + length + 1, dtype=mx.int32)[None, :]
+            with (
+                patch.object(tiny_llm_ext, "quantized_matmul", wraps=tiny_llm_ext.quantized_matmul) as proj,
+                patch.object(tiny_llm_ext, "rms_norm", wraps=tiny_llm_ext.rms_norm) as norm,
+                patch.object(tiny_llm_ext, "rope", wraps=tiny_llm_ext.rope) as rope,
+                patch.object(tiny_llm_ext, "swiglu", wraps=tiny_llm_ext.swiglu) as swiglu,
+            ):
+                logits = model(tokens, offset, cache)
+                mx.eval(logits)
+                assert proj.call_count == 7 * layers + 1
+                assert all(call.kwargs["use_simd"] for call in proj.call_args_list), checkpoint
+                assert (norm.call_count, rope.call_count, swiglu.call_count) == expected_calls, checkpoint
+            assert logits.shape == (1, length, reference.args.vocab_size)
+            assert logits.dtype == mx.bfloat16
+            assert all(c.offset == offset + length for c in cache)
+            if offset in previous:
+                assert mx.allclose(logits, previous[offset], atol=0.05, rtol=0.05).item(), checkpoint
+            previous[offset] = logits
 
 
 @pytest.mark.parametrize("checkpoint", ["kv-cache", "quantized-matvec", "simd-matmul"])
