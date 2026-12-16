@@ -3,8 +3,12 @@ from typing import Optional
 
 import mlx.core as mx
 
+from .attention import causal_mask
+
 
 class TinyKvCache(ABC):
+    offset: int
+
     @abstractmethod
     def update_and_fetch(
         self,
@@ -12,7 +16,7 @@ class TinyKvCache(ABC):
         value: mx.array,
         mask_length: int | None = None,
         mask: mx.array | str | None = None,
-    ) -> tuple[mx.array, mx.array, int, Optional[mx.array]]:
+    ) -> tuple[mx.array, mx.array, int | None, mx.array | str | None]:
         """
         Update the key-value cache and fetch the updated key-value cache.
 
@@ -23,17 +27,19 @@ class TinyKvCache(ABC):
             mask: The mask to use (only used in batching mode)
 
         Returns:
-            A tuple of the updated key-value cache, the updated value, the sequence length, and the mask.
-            In week 2 day 1, we only need to return the updated key-value cache, the updated value.
-            In week 2 day 6/7, we need to return the updated key-value cache, the updated value, the sequence length, and the mask.
-            so that the batching kv cache can use this information to generate the mask.
+            Updated keys, values, sequence length and mask. A batch has no
+            single sequence length, so its third return value is None.
         """
+
+    def release(self):
+        """Release any storage owned by this request."""
 
 
 class BatchingKvCache(TinyKvCache):
-    def __init__(self, max_active_requests: int, max_seq_len: int):
+    def __init__(self, max_active_requests: int, max_seq_len: int | None = None):
         self.max_active_requests = max_active_requests
         self.max_seq_len = max_seq_len
+        self.slots: list[TinyKvCache | None] = [None] * max_active_requests
 
     def update_and_fetch(
         self,
@@ -41,14 +47,67 @@ class BatchingKvCache(TinyKvCache):
         values: mx.array,
         mask_length: int | None = None,
         mask: mx.array | str | None = None,
-    ) -> tuple[mx.array, mx.array, int, Optional[mx.array]]:
-        pass
+    ) -> tuple[mx.array, mx.array, None, mx.array]:
+        if (
+            keys.ndim != 4
+            or keys.shape != values.shape
+            or keys.shape[0] != self.max_active_requests
+        ):
+            raise ValueError("expected matching [slots, heads, tokens, dim] keys and values")
+        B, H, tokens, D = keys.shape
+        L = tokens if mask_length is None else mask_length
+
+        # Determine the live width and check limits before advancing any slot.
+        active = [(i, cache) for i, cache in enumerate(self.slots) if cache is not None]
+        S = tokens
+        for i, cache in active:
+            end = cache.offset + tokens
+            if self.max_seq_len is not None and end > self.max_seq_len:
+                raise ValueError(f"slot {i} exceeds max_seq_len")
+            if (
+                isinstance(cache, TinyKvFullCache)
+                and cache.capacity is not None
+                and end > cache.capacity
+            ):
+                raise ValueError(f"slot {i} exceeds KV cache capacity")
+            S = max(S, end)
+
+        batched_keys = mx.zeros((B, H, S, D), dtype=keys.dtype)
+        batched_values = mx.zeros((B, H, S, D), dtype=values.dtype)
+        batch_mask = mx.full((B, 1, L, S), -mx.inf, dtype=keys.dtype)
+        causal = causal_mask(L, S, keys.dtype)
+        if isinstance(mask, mx.array):
+            mask = mx.broadcast_to(mask, batch_mask.shape)
+        elif mask not in (None, "causal"):
+            raise ValueError(f"unsupported attention mask: {mask}")
+
+        # Only real tokens enter the per-request caches. Padding is temporary.
+        for i, cache in active:
+            k, v, _, _ = cache.update_and_fetch(keys[i : i + 1], values[i : i + 1])
+            start = S - k.shape[2]
+            batched_keys[i, :, start:, :] = k[0]
+            batched_values[i, :, start:, :] = v[0]
+            # Right alignment makes this suffix equal to causal_mask(L, S_i).
+            batch_mask[i, 0, :, start:] = causal[:, start:]
+
+        if isinstance(mask, mx.array):
+            batch_mask = batch_mask + mask
+        return batched_keys, batched_values, None, batch_mask
 
     def add_request(self, prefilled: TinyKvCache, id: int):
-        pass
+        if not 0 <= id < self.max_active_requests:
+            raise IndexError("invalid decode slot")
+        if self.slots[id] is not None or prefilled in self.slots:
+            raise ValueError("decode slot or request is already in use")
+        self.slots[id] = prefilled
 
     def remove_request(self, id: int):
-        pass
+        if not 0 <= id < self.max_active_requests:
+            raise IndexError("invalid decode slot")
+        cache = self.slots[id]
+        if cache is not None:
+            cache.release()
+            self.slots[id] = None
 
 
 class TinyKvFullCache(TinyKvCache):
