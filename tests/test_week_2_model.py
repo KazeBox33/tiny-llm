@@ -12,16 +12,16 @@ from tiny_llm.qwen3_week2 import Qwen3ModelWeek2
 from extensions import tiny_llm_ext
 
 
-def tiny_reference(*, tied=True, seed=7):
+def tiny_reference(*, tied=True, seed=7, head_dim=32):
     mx.random.seed(seed)
     args = ModelArgs(
         model_type="qwen3",
-        hidden_size=128,
+        hidden_size=4 * head_dim,
         num_hidden_layers=2,
-        intermediate_size=256,
+        intermediate_size=8 * head_dim,
         num_attention_heads=4,
         num_key_value_heads=2,
-        head_dim=32,
+        head_dim=head_dim,
         rms_norm_eps=1e-6,
         vocab_size=32,
         max_position_embeddings=64,
@@ -143,6 +143,32 @@ def test_swiglu_checkpoint_fuses_each_mlp_only_when_selected():
                 assert gate.dtype == up.dtype == mx.bfloat16
         assert mx.allclose(actual, expected, atol=0.05, rtol=0.05).item()
         assert all(layer.offset == offset + length for layer in cache)
+
+
+def test_tiled_prefill_checkpoint_routes_each_layer_and_keeps_cached_decode():
+    reference = tiny_reference(head_dim=128)
+    control = Qwen3ModelWeek2(reference, checkpoint="swiglu")
+    tiled = Qwen3ModelWeek2(reference, checkpoint="tiled-prefill")
+    cache = tiled.create_kv_cache(capacity=14)
+    control_cache = control.create_kv_cache(capacity=14)
+    native = tiny_llm_ext._ext
+    # Short prefix, eligible prefill with cached keys, then one-token decode.
+    for offset, length, expected_calls in [(0, 3, 0), (3, 10, len(cache)), (13, 1, 0)]:
+        tokens = mx.arange(offset, offset + length, dtype=mx.int32)[None, :]
+        with patch.object(native, "_dense_attention_prefill_mma", wraps=native._dense_attention_prefill_mma) as op:
+            expected = control(tokens, offset, control_cache)
+            op.assert_not_called()
+            actual = tiled(tokens, offset, cache)
+            mx.eval(actual, expected)
+            assert op.call_count == expected_calls
+        assert actual.shape == expected.shape == (1, length, reference.args.vocab_size)
+        assert actual.dtype == expected.dtype == mx.bfloat16
+        assert mx.allclose(actual, expected, atol=0.05, rtol=0.05).item()
+        assert all(entry.offset == offset + length for entry in cache)
+    for block in tiled.layers_inner:
+        assert block.self_attn.attention_dispatch_counts == {
+            "tiled_prefill": 1, "tiled_prefill_fallback": 2, "readable": 2,
+        }
 
 
 @pytest.mark.parametrize("seed", [0, 4])

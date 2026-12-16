@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import mlx.core as mx
 from .basics import linear, silu
@@ -48,6 +48,9 @@ WEEK2_CHECKPOINT_FEATURES = {
         fast_rms_norm=True, fast_rope=True, fast_swiglu=True,
     ),
 }
+WEEK2_CHECKPOINT_FEATURES["tiled-prefill"] = replace(
+    WEEK2_CHECKPOINT_FEATURES["swiglu"], tiled_prefill_attention=True
+)
 WEEK2_CHECKPOINTS = tuple(WEEK2_CHECKPOINT_FEATURES)
 
 
@@ -209,6 +212,7 @@ class Qwen3TransformerBlock:
         norm_cls=RMSNorm,
         rope_cls=RoPE,
         fast_swiglu: bool = False,
+        use_tiled_prefill_attention: bool = False,
     ):
         self.num_attention_heads=num_attention_heads
         self.hidden_size=hidden_size
@@ -242,6 +246,7 @@ class Qwen3TransformerBlock:
             use_flash_attention=use_flash_attention,
             norm_cls=norm_cls,
             rope_cls=rope_cls,
+            use_tiled_prefill_attention=use_tiled_prefill_attention,
         )
 
         self.mlp = Qwen3MLP(
@@ -341,6 +346,7 @@ class Qwen3ModelWeek2:
                 norm_cls=norm_cls,
                 rope_cls=FastRoPE if self.fast_rope else RoPE,
                 fast_swiglu=features.fast_swiglu,
+                use_tiled_prefill_attention=features.tiled_prefill_attention,
             )
 
             self.layers_inner.append(layer)

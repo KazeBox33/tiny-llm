@@ -21,7 +21,7 @@ parser.add_argument("--sampler-top-p", type=float, default=None)
 parser.add_argument("--sampler-top-k", type=int, default=None)
 parser.add_argument("--enable-thinking", action="store_true")
 parser.add_argument("--enable-flash-attn", action="store_true")
-parser.add_argument("--week2-checkpoint", help="Week 2 checkpoint, e.g. quantized-matvec or simd-matmul")
+parser.add_argument("--week2-checkpoint", help="Week 2 checkpoint, e.g. swiglu or tiled-prefill")
 parser.add_argument("--max-tokens", type=int, help="Limit learner generation (without a draft model)")
 
 args = parser.parse_args()
@@ -89,12 +89,15 @@ with mx.stream(mx.gpu if args.device == "gpu" else mx.cpu):
             print(f"Using week1 loader for {args.model}")
             tiny_llm_model = models.dispatch_model(args.model, mlx_model, week=1)
         elif args.loader == "week2":
-            print(
-                f"Using week2 loader with flash_attn={args.enable_flash_attn} thinking={args.enable_thinking} for {args.model}"
-            )
             tiny_llm_model = models.dispatch_model(
                 args.model, mlx_model, week=2, enable_flash_attn=args.enable_flash_attn, **week2_options
             )
+            mode = (
+                f"checkpoint={tiny_llm_model.checkpoint}"
+                if args.solution == "tiny_llm"
+                else f"flash_attn={args.enable_flash_attn}"
+            )
+            print(f"Using week2 loader with {mode} thinking={args.enable_thinking} for {args.model}")
             if draft_mlx_model is not None:
                 print(f"Using draft model {args.draft_model}")
                 draft_tiny_llm_model = models.dispatch_model(
