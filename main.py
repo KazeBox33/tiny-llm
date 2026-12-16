@@ -173,6 +173,12 @@ with mx.stream(mx.gpu if args.device == "gpu" else mx.cpu):
                 enable_flash_attn=args.enable_flash_attn,
                 **dispatch_kwargs,
             )
+            mode = (
+                f"checkpoint={tiny_llm_model.checkpoint}"
+                if args.solution == "tiny_llm"
+                else f"flash_attn={args.enable_flash_attn}"
+            )
+            print(f"Using week2 loader with {mode} thinking={args.enable_thinking} for {args.model}")
             if draft_mlx_model is not None:
                 print(f"Using draft model {args.draft_model}")
                 draft_tiny_llm_model = models.dispatch_model(
