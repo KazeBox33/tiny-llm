@@ -4,7 +4,13 @@ import mlx.core as mx
 from .basics import linear, silu
 from .attention import scaled_dot_product_attention_grouped
 from .layer_norm import RMSNorm
-from .week2_kernels import FastRMSNorm, FastRoPE, swiglu
+from .week2_kernels import (
+    DENSE_PREFILL_MIN_QUERY,
+    FastRMSNorm,
+    FastRoPE,
+    dense_prefill_attention_mma,
+    swiglu,
+)
 from .positional_encoding import RoPE
 from typing import Any
 from .embedding import Embedding, QuantizedEmbedding
@@ -71,12 +77,13 @@ class Qwen3MultiHeadAttention:
         use_flash_attention: bool = False,
         norm_cls=RMSNorm,
         rope_cls=RoPE,
+        use_tiled_prefill_attention: bool = False,
     ):
         self.hidden_size=hidden_size
         self.num_heads=num_heads
         self.num_kv_heads=num_kv_heads
         self.head_dim=head_dim
-        self.scale=mx.rsqrt(head_dim)
+        self.scale = head_dim**-0.5
 # 768 -> vocab_size
         self.wq=wq
         self.wk=wk
@@ -88,6 +95,12 @@ class Qwen3MultiHeadAttention:
 
         self.rope = rope_cls(head_dim, max_seq_len, theta, traditional=False)
         self.use_flash_attention=use_flash_attention
+        self.use_tiled_prefill_attention = use_tiled_prefill_attention
+        self.attention_dispatch_counts = {
+            "tiled_prefill": 0,
+            "tiled_prefill_fallback": 0,
+            "readable": 0,
+        }
 
     def __call__(
         self,
@@ -118,15 +131,29 @@ class Qwen3MultiHeadAttention:
         k=k.transpose(0,2,1,3)
         v=v.transpose(0,2,1,3)
 
-        k,v,_,mask=cache.update_and_fetch(k,v,mask_length=L,mask=mask)
+        k, v, _, mask = cache.update_and_fetch(k, v, mask_length=L, mask=mask)
 
-        out=scaled_dot_product_attention_grouped(
-            q.astype(mx.float32),
-            k.astype(mx.float32),
-            v.astype(mx.float32),
-            scale=self.scale,
-            mask=mask,
-        ).astype(x.dtype)
+        # Route on the new query length, not the number of cached keys.
+        if (
+            self.use_tiled_prefill_attention
+            and L >= DENSE_PREFILL_MIN_QUERY
+            and self.head_dim == 128
+            and q.dtype == k.dtype == v.dtype == mx.bfloat16
+        ):
+            out = dense_prefill_attention_mma(q, k, v, scale=self.scale, mask=mask)
+            self.attention_dispatch_counts["tiled_prefill"] += 1
+        else:
+            out = scaled_dot_product_attention_grouped(
+                q.astype(mx.float32),
+                k.astype(mx.float32),
+                v.astype(mx.float32),
+                scale=self.scale,
+                mask=mask,
+            )
+            self.attention_dispatch_counts["readable"] += 1
+            if self.use_tiled_prefill_attention:
+                self.attention_dispatch_counts["tiled_prefill_fallback"] += 1
+        out = out.astype(x.dtype)
 
         out=out.transpose(0,2,1,3).reshape(B,L,self.num_heads*self.head_dim)
         return _project(out,self.wo)

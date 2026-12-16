@@ -98,18 +98,24 @@ def scaled_dot_product_attention_grouped(  #
 
     scores=query@key.swapaxes(-1,-2) *scale
 
-    if mask is not None:
-        if mask=="causal":
-            if L > S:
-                raise ValueError("causal attention requires S >= L")
-            scores=scores+causal_mask(L,S,scores.dtype)
-        else:
-            mask=mx.broadcast_to(mask,(*batch_dims,H_q,L,S)) #广播
-            mask=mask.reshape(*batch_dims,H,n_repeats,L,S)
-            scores=scores+mask
+    fully_masked = None
+    if isinstance(mask, str):
+        if mask != "causal":
+            raise ValueError(f"unsupported attention mask: {mask}")
+        if L > S:
+            raise ValueError("causal attention requires S >= L")
+        scores = scores + causal_mask(L, S, scores.dtype)
+    elif mask is not None:
+        mask = mx.broadcast_to(mask, (*batch_dims, H_q, L, S))
+        mask = mask.reshape(*batch_dims, H, n_repeats, L, S)
+        # Avoid softmax(-inf, ..., -inf); empty rows contribute no value.
+        fully_masked = mx.all(mask == -mx.inf, axis=-1, keepdims=True)
+        scores = mx.where(fully_masked, 0, scores + mask)
 
-    attention_weights=softmax(scores,axis=-1)
-    output=attention_weights@value
+    attention_weights = softmax(scores, axis=-1)
+    if fully_masked is not None:
+        attention_weights = mx.where(fully_masked, 0, attention_weights)
+    output = attention_weights @ value
     return output.reshape(expected_shape)
 
 
