@@ -30,3 +30,16 @@ def dispatch_model(model_name: str, mlx_model, week: int, **kwargs):
         return Qwen3ModelWeek3(mlx_model, **kwargs)
     else:
         raise ValueError(f"{model_name} for week {week} not supported")
+
+
+def dispatch_week3_batch_model(
+    model_name: str, mlx_model, *, enable_flash_attn: bool = False
+) -> Qwen3ModelWeek2:
+    """Keep Week 2's dense cache and fused kernels; use MLX only for projections."""
+    return dispatch_model(
+        model_name,
+        mlx_model,
+        week=2,
+        use_mlx_quantized_linear=True,
+        enable_flash_attn=enable_flash_attn,
+    )

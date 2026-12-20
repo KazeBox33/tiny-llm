@@ -8,6 +8,8 @@ import numpy as np
 import pytest
 from mlx_lm.models.qwen3 import Model, ModelArgs
 
+from tiny_llm.kv_cache import BatchingKvCache
+from tiny_llm.models import dispatch_week3_batch_model
 from tiny_llm.qwen3_week2 import Qwen3ModelWeek2
 from extensions import tiny_llm_ext
 
@@ -67,6 +69,35 @@ def test_checkpoint_routes_all_projections_and_matches_mlx(tied, checkpoint):
         assert actual.shape == expected.shape == (1, length, reference.args.vocab_size)
         assert mx.allclose(actual, expected, rtol=0.05, atol=0.05).item()
         assert all(c.offset == offset + length for c in cache)
+
+
+@pytest.mark.parametrize("tied", [True, False])
+def test_week3_batch_model_only_delegates_projections_to_mlx(tied):
+    reference = tiny_reference(tied=tied)
+    model = dispatch_week3_batch_model("qwen3-0.6b", reference)
+    assert model.checkpoint == "tiled-prefill"
+    assert Qwen3ModelWeek2(reference).checkpoint == "quantized-matvec"
+
+    # Slot 0 has a prefix, slot 1 is idle, and slot 2 just joined.
+    caches = [BatchingKvCache(3) for _ in model.layers_inner]
+    first = model.create_kv_cache()
+    model(mx.array([[1, 2]]), 0, first)
+    for batch, left, right in zip(caches, first, model.create_kv_cache()):
+        batch.add_request(left, 0)
+        batch.add_request(right, 2)
+
+    with (
+        patch.object(mx, "quantized_matmul", wraps=mx.quantized_matmul) as mlx_op,
+        patch.object(tiny_llm_ext, "quantized_matmul", side_effect=AssertionError("unexpected W4 kernel")),
+        patch.object(tiny_llm_ext, "rope", wraps=tiny_llm_ext.rope) as rope,
+    ):
+        actual = model(mx.array([[3], [0], [7]]), [2, 0, 0], caches)
+        mx.eval(actual)
+    assert mlx_op.call_count == 7 * model.num_hidden_layers + 1
+    assert rope.call_count == 2 * model.num_hidden_layers
+    for slot, ids in [(0, [1, 2, 3]), (2, [7])]:
+        expected = model(mx.array([ids]), 0, model.create_kv_cache(), logits_to_keep=1)
+        assert mx.allclose(actual[slot], expected[0], atol=0.05, rtol=0.05).item()
 
 
 def test_unknown_checkpoint_rejected():
