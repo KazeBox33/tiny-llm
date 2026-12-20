@@ -31,6 +31,9 @@ class TinyKvCache(ABC):
             single sequence length, so its third return value is None.
         """
 
+    def materialize(self):
+        """Finish pending cache writes before the next prefill chunk."""
+
     def release(self):
         """Release any storage owned by this request."""
 
@@ -194,6 +197,10 @@ class TinyKvFullCache(TinyKvCache):
         self.physical_growth_copy_bytes += copied_bytes
         self.growth_copy_bytes += copied_bytes
         return key,value,self.offset,mask
+
+    def materialize(self):
+        if self.key_values is not None:
+            mx.eval(*self.key_values)
 
     def release(self):
         """Drop the request's K/V storage, even when capacity is reserved."""

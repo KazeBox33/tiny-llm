@@ -24,6 +24,8 @@ class Request:
         prompt_idx: int = 0,
         max_seq_len: int | None = None,
     ):
+        if prefill_max_step <= 0:
+            raise ValueError("prefill_max_step must be positive")
         ids = tokenizer.encode(prompt, add_special_tokens=False)
         if not ids:
             raise ValueError("prompt must contain at least one token")
@@ -54,13 +56,21 @@ class Request:
         self.prompt_idx = prompt_idx
 
     def try_prefill(self):
-        """Day 1 processes the whole prompt. Day 2 will use prefill_max_step."""
+        """Advance one prompt chunk, yielding to active decodes between chunks."""
         if self.is_prefill_done:
             raise ValueError("prefill called after done")
-        token = _step(self.model, self.prefill_tokens[None, :], [0], self.kv_cache)
-        self.offset = self.prefill_tokens.size
-        self.is_prefill_done = True
-        self.decode_done(token.item(), update_offset=False)
+
+        start = self.offset
+        chunk = self.prefill_tokens[start : start + self.prefill_max_step]
+        token = _step(self.model, chunk[None, :], [start], self.kv_cache)
+        for layer_cache in self.kv_cache:
+            layer_cache.materialize()
+
+        self.offset += chunk.size
+        self.is_prefill_done = self.offset == self.prefill_tokens.size
+        if self.is_prefill_done:
+            # Only the last prompt position predicts the first generated token.
+            self.decode_done(token.item(), update_offset=False)
 
     def decode_done(self, token, update_offset=True):
         if self.is_done:
@@ -145,7 +155,7 @@ def batch_generate(
     start_time = datetime.now()
 
     while next_idx < len(prompts) or pending is not None or any(decode_requests):
-        # Prefill at most one new request. A full batch keeps it pending.
+        # Keep the same pending request across chunks and while waiting for a slot.
         if pending is None and next_idx < len(prompts):
             pending = Request(
                 model,
@@ -156,15 +166,17 @@ def batch_generate(
                 max_seq_len=max_seq_len,
             )
             next_idx += 1
-            pending.try_prefill()
 
         if pending is not None:
+            if not pending.is_prefill_done:
+                pending.try_prefill()
+
             if pending.is_done:
                 result.append((pending.prompt_idx, pending.text()))
                 for layer_cache in pending.kv_cache:
                     layer_cache.release()
                 pending = None
-            elif None in decode_requests:
+            elif pending.is_prefill_done and None in decode_requests:
                 slot = decode_requests.index(None)
                 for batch, layer_cache in zip(kv_cache, pending.kv_cache, strict=True):
                     batch.add_request(layer_cache, slot)
