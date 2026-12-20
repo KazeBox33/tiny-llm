@@ -1,9 +1,9 @@
-"""Track full-prompt calls, per-layer offsets, and slot reuse without model files."""
+"""Track prompt chunks, per-layer offsets, and slot reuse without model files."""
 
 import mlx.core as mx
 import pytest
 
-from tiny_llm.batch import batch_generate
+from tiny_llm.batch import Request, batch_generate
 from tiny_llm.kv_cache import BatchingKvCache, TinyKvFullCache
 
 
@@ -47,12 +47,47 @@ class CountingModel:
             for layer in cache:
                 assert [c.offset if c else 0 for c in layer.slots] == offsets
         else:
+            assert offsets == [cache[0].offset]
+            assert all(layer.offset == offsets[0] for layer in cache)
             self.prefills.append(inputs[0].tolist())
 
         kv = inputs[:, None, :, None].astype(mx.float32)
         for layer in cache:
             layer.update_and_fetch(kv, kv)
         return (mx.arange(10) == inputs[:, -1:, None] + 1).astype(mx.float32)
+
+
+def test_only_the_last_chunk_starts_generation():
+    model = CountingModel()
+    req = Request(model, DigitTokenizer(), "18236", prefill_max_step=2)
+
+    # The first chunk predicts EOS, but three prompt tokens still remain.
+    for end in (2, 4):
+        req.try_prefill()
+        assert req.offset == end
+        assert all(layer.offset == end for layer in req.kv_cache)
+        assert not req.is_prefill_done and not req.is_done
+        assert req.next_token is None and req.text() == ""
+
+    req.try_prefill()
+    assert model.prefills == [[1, 8], [2, 3], [6]]
+    assert req.offset == 5 and req.is_prefill_done
+    assert req.next_token == 7 and req.text() == "7"
+
+
+def test_decode_continues_while_a_new_prompt_is_chunked():
+    model = CountingModel()
+    result = batch_generate(
+        model, DigitTokenizer(), ["1", "18236"], batch_size=2, prefill_step=2
+    )
+    assert model.prefills == [[1], [1, 8], [2, 3], [6]]
+    assert model.steps[:4] == [
+        ([2, 0], [1, 0]),
+        ([3, 0], [2, 0]),
+        ([4, 0], [3, 0]),
+        ([5, 7], [4, 5]),
+    ]
+    assert result == [(1, "78"), (0, "2345678")]
 
 
 def test_requests_keep_their_offsets_as_neighbors_leave_and_join():
@@ -63,7 +98,7 @@ def test_requests_keep_their_offsets_as_neighbors_leave_and_join():
     )
     assert prompts == ["12", "7", "6"]
     assert result == [(1, "8"), (2, "78"), (0, "345678")]
-    assert model.prefills == [[1, 2], [7], [6]]
+    assert model.prefills == [[1], [2], [7], [6]]
     assert model.steps[:3] == [
         ([3, 0], [2, 0]),  # idle slot
         ([4, 8], [3, 1]),  # second request finishes
