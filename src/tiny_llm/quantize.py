@@ -152,16 +152,26 @@ def quantized_matvec_custom(
     return quantized_matmul(scales, biases, group_size, bits, a, b, transpose_b, use_simdgroup=True)
 
 
+def mlx_quantized_linear(
+    x: mx.array,
+    w: QuantizedWeights,
+    bias: mx.array | None = None,
+) -> mx.array:
+    # w.biases belongs to the quantization groups; bias is per output channel.
+    output = mx.quantized_matmul(
+        x, w.weight, scales=w.scales, biases=w.biases,
+        transpose=True, group_size=w.group_size, bits=w.bits,
+    )
+    return output if bias is None else output + bias
+
+
 def quantized_linear(  # 4bit  bf16
     x: mx.array,
     w: QuantizedWeights,
     bias: mx.array | None = None,
 ) -> mx.array:
     if w.use_mlx_quantized_linear:
-        output = mx.quantized_matmul(
-            x, w.weight, w.scales, w.biases, transpose=True, group_size=w.group_size, bits=w.bits
-        )
-        return output if bias is None else output + bias
+        return mlx_quantized_linear(x, w, bias)
 
     rows = prod(x.shape[:-1])
     args = (w.scales, w.biases, w.group_size, w.bits, x, w.weight)
