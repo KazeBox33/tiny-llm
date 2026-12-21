@@ -1,9 +1,12 @@
 from abc import ABC, abstractmethod
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import mlx.core as mx
 
 from .attention import causal_mask
+
+if TYPE_CHECKING:
+    from .paged_kv_cache import PagedKvMetadata
 
 
 class TinyKvCache(ABC):
@@ -96,6 +99,59 @@ class BatchingKvCache(TinyKvCache):
         if isinstance(mask, mx.array):
             batch_mask = batch_mask + mask
         return batched_keys, batched_values, None, batch_mask
+
+    def update_and_fetch_paged(
+        self,
+        keys: mx.array,
+        values: mx.array,
+        mask_length: int | None = None,
+        mask: mx.array | str | None = None,
+    ) -> "PagedKvMetadata":
+        from .paged_kv_cache import TinyKvPagedCache
+
+        if (
+            keys.ndim != 4
+            or keys.shape != values.shape
+            or keys.shape[0] != self.max_active_requests
+        ):
+            raise ValueError("expected matching [slots, heads, tokens, dim] keys and values")
+
+        active: dict[int, TinyKvPagedCache] = {}
+        pool = None
+        for i, cache in enumerate(self.slots):
+            if cache is None:
+                continue
+            if not isinstance(cache, TinyKvPagedCache):
+                raise ValueError("paged batches require a paged cache in every active slot")
+            if pool is not None and cache.pool is not pool:
+                raise ValueError("all slots must share one layer's page pool")
+            pool = cache.pool
+            if (
+                self.max_seq_len is not None
+                and cache.offset + keys.shape[2] > self.max_seq_len
+            ):
+                raise ValueError(f"slot {i} exceeds max_seq_len")
+            pool.validate_chunk(keys[i : i + 1], values[i : i + 1])
+            active[i] = cache
+        if pool is None:
+            raise ValueError("a paged batch needs at least one active request")
+
+        with pool.append_transaction(list(active.values())):
+            for i, cache in active.items():
+                cache.update_and_fetch_paged(
+                    keys[i : i + 1], values[i : i + 1], mask_length, mask
+                )
+
+            # Keep the original slot order, including holes. Only page IDs need padding.
+            width = max(cache.num_pages for cache in active.values())
+            table = [[-1] * width for _ in self.slots]
+            lengths = [0] * self.max_active_requests
+            for i, cache in active.items():
+                table[i][: cache.num_pages] = cache.page_ids
+                lengths[i] = cache.offset
+            return pool.metadata(
+                mx.array(table, dtype=mx.int32), mx.array(lengths, dtype=mx.int32), mask
+            )
 
     def add_request(self, prefilled: TinyKvCache, id: int):
         if not 0 <= id < self.max_active_requests:
