@@ -3,6 +3,8 @@ from dataclasses import dataclass
 
 import mlx.core as mx
 
+from extensions import tiny_llm_ext
+
 from .kv_cache import TinyKvCache
 
 
@@ -132,10 +134,10 @@ class TinyKvPagedPool:
             # Only the first write tells us the number of KV heads, head dim and dtype.
             self._grow(key, self.num_pages)
         keys, values = self._storage
-        index = mx.array([page_id, start], dtype=mx.int32)
+        # Keep the lazy write dependencies even though the physical buffers are shared.
         self._storage = (
-            mx.slice_update(keys, key, start_indices=index, axes=(0, 2)),
-            mx.slice_update(values, value, start_indices=index, axes=(0, 2)),
+            tiny_llm_ext.paged_cache_update(keys, mx.contiguous(key), page_id, start),
+            tiny_llm_ext.paged_cache_update(values, mx.contiguous(value), page_id, start),
         )
 
     def free_page(self, page_id: int) -> None:

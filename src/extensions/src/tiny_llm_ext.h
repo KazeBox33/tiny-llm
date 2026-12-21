@@ -82,6 +82,22 @@ private:
     int num_kv_heads_;
 };
 
+mx::array paged_cache_update(const mx::array& pages, const mx::array& values, int page_id,
+                             int start, mx::StreamOrDevice s = {});
+
+class PagedCacheUpdate : public mx::Primitive {
+public:
+    PagedCacheUpdate(mx::Stream stream, int page_id, int start)
+        : mx::Primitive(stream), page_id_(page_id), start_(start) {}
+    void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override;
+    void eval_gpu(const std::vector<mx::array>&, std::vector<mx::array>&) override;
+    const char* name() const override { return "PagedCacheUpdate"; }
+
+private:
+    int page_id_;
+    int start_;
+};
+
 mx::array quantized_matmul(
     const mx::array &scales,
     const mx::array &biases,

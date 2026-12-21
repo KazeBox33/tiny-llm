@@ -38,6 +38,7 @@ target_sources(
   ${CMAKE_CURRENT_LIST_DIR}/src/axpby.cpp
   ${CMAKE_CURRENT_LIST_DIR}/src/quantized_matmul.cpp
   ${CMAKE_CURRENT_LIST_DIR}/src/week2_kernels.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/src/paged_attention.cpp
   ${CMAKE_CURRENT_LIST_DIR}/src/utils.cpp
 )
 
@@ -62,6 +63,7 @@ if(MLX_BUILD_METAL)
     ${CMAKE_CURRENT_LIST_DIR}/src/axpby.metal
     ${CMAKE_CURRENT_LIST_DIR}/src/quantized_matmul.metal
     ${CMAKE_CURRENT_LIST_DIR}/src/week2_kernels.metal
+    ${CMAKE_CURRENT_LIST_DIR}/src/paged_attention.metal
     DEPS
     ${CMAKE_CURRENT_LIST_DIR}/src/cooperative_matrix.h
     INCLUDE_DIRS

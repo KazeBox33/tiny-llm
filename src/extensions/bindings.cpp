@@ -17,6 +17,8 @@ NB_MODULE(_ext, m) { //创建python模块
     m.def("rope", &tiny_llm_ext::rope, "x"_a, "offsets"_a, "dims"_a, "base"_a,
           "traditional"_a = false, "stream"_a = nb::none());
     m.def("swiglu", &tiny_llm_ext::swiglu, "gate"_a, "up"_a, "stream"_a = nb::none());
+    m.def("paged_cache_update", &tiny_llm_ext::paged_cache_update, "pages"_a, "values"_a,
+          "page_id"_a, "start"_a, "stream"_a = nb::none());
     m.def("_dense_attention_prefill_mma", &tiny_llm_ext::_dense_attention_prefill_mma, "query"_a, "key"_a, "value"_a,
           "mask"_a, "scale"_a, "is_causal"_a, "has_mask"_a, "num_heads"_a, "num_kv_heads"_a, "stream"_a = nb::none());
 

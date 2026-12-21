@@ -12,6 +12,25 @@ def _tokens(start, count):
     return keys, -keys
 
 
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+def test_cross_page_append_updates_existing_buffers_for_all_heads(dtype):
+    pool = TinyKvPagedPool(page_size=4)
+    cache = TinyKvPagedCache(pool)
+    keys = mx.arange(42, dtype=dtype).reshape(1, 2, 7, 3)
+    cache.update_and_fetch_paged(keys[:, :, :3], -keys[:, :, :3])
+    cache.materialize()
+    first_page = pool.read_page(0)
+    mx.eval(*first_page)
+
+    # One token fits on page 0. The next three go to page 1 with a gap between source heads.
+    cache.update_and_fetch_paged(keys[:, :, 3:], -keys[:, :, 3:])
+    cache.materialize()
+    assert cache.page_lens == [4, 3]
+    for old_view, dense, expected in zip(first_page, cache.gather_dense(), (keys, -keys), strict=True):
+        assert mx.array_equal(old_view, expected[:, :, :4]).item()
+        assert mx.array_equal(dense, expected).item()
+
+
 def test_interleaved_requests_keep_page_order_and_reuse_returned_pages():
     pool = TinyKvPagedPool(page_size=4)
     a, b, c = (TinyKvPagedCache(pool) for _ in range(3))
