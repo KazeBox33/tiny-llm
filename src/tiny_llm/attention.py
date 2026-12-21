@@ -69,10 +69,15 @@ class SimpleMultiHeadAttention:
         return linear(attention_output,self.wo)
 
 
-def causal_mask(L: int, S: int, dtype: mx.Dtype) -> mx.array: #L 这次有多少个 query token 要计算 attention S: 每个 query token 可以去看的 key/value token 总数
-    mask=mx.tril(mx.ones((L,S)),k=S-L)
-    mask=mx.where(mask,mx.array(0),mx.array(-mx.inf))
-    return mask.astype(dtype)
+def causal_mask(L: int, S: int, dtype: mx.Dtype) -> mx.array:
+    """为当前块的 L 个 Query 和包含历史前缀的 S 个 Key 构造加性掩码。"""
+    if L > S:
+        raise ValueError("causal attention requires S >= L")
+
+    # 块内第 i 行对应绝对位置 prefix_len + i，可看到此前的所有 Key 和自身。
+    prefix_len = S - L
+    visible = mx.tri(L, S, k=prefix_len, dtype=mx.bool_)
+    return mx.where(visible, mx.array(0, dtype=dtype), mx.array(-mx.inf, dtype=dtype))
 
 
 def scaled_dot_product_attention_grouped(  # k v 复用头
@@ -101,8 +106,6 @@ def scaled_dot_product_attention_grouped(  # k v 复用头
     if isinstance(mask, str):
         if mask != "causal":
             raise ValueError(f"unsupported attention mask: {mask}")
-        if L > S:
-            raise ValueError("causal attention requires S >= L")
         scores = scores + causal_mask(L, S, scores.dtype)
     elif mask is not None:
         mask = mx.broadcast_to(mask, (*batch_dims, H_q, L, S))

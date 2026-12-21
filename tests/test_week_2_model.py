@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 from mlx_lm.models.qwen3 import Model, ModelArgs
 
+from tiny_llm.attention import causal_mask
 from tiny_llm.kv_cache import BatchingKvCache
 from tiny_llm.models import dispatch_week3_batch_model
 from tiny_llm.qwen3_week2 import Qwen3ModelWeek2
@@ -98,6 +99,41 @@ def test_week3_batch_model_only_delegates_projections_to_mlx(tied):
     for slot, ids in [(0, [1, 2, 3]), (2, [7])]:
         expected = model(mx.array([ids]), 0, model.create_kv_cache(), logits_to_keep=1)
         assert mx.allclose(actual[slot], expected[0], atol=0.05, rtol=0.05).item()
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
+def test_week3_rectangular_mask_keeps_prefix_and_blocks_future_tokens(dtype):
+    # Five cached tokens followed by three queries at absolute positions 5, 6, 7.
+    mask = causal_mask(L=3, S=8, dtype=dtype)
+    expected = mx.array([
+        [0, 0, 0, 0, 0, 0, -mx.inf, -mx.inf],
+        [0, 0, 0, 0, 0, 0,       0, -mx.inf],
+        [0, 0, 0, 0, 0, 0,       0,       0],
+    ], dtype=dtype)
+    assert mask.dtype == dtype
+    assert mx.array_equal(mask, expected).item()
+
+
+def test_week3_rectangular_mask_rejects_missing_keys():
+    with pytest.raises(ValueError, match="S >= L"):
+        causal_mask(L=3, S=2, dtype=mx.float32)
+
+
+@pytest.mark.parametrize("chunks", [(5, 3), (5, 1), (9, 9, 3)])
+def test_week3_chunked_prefill_matches_one_shot_logits_at_every_position(chunks):
+    # The second 9-token chunk uses tiled attention with a nonempty KV prefix.
+    model = dispatch_week3_batch_model("qwen3-0.6b", tiny_reference(head_dim=128))
+    tokens = mx.arange(sum(chunks), dtype=mx.int32)[None, :]
+    full = model(tokens, [0], model.create_kv_cache())
+    cache = model.create_kv_cache()
+    start = 0
+    for length in chunks:
+        end = start + length
+        logits = model(tokens[:, start:end], [start], cache)
+        assert all(layer.offset == end for layer in cache)
+        assert logits.shape == full[:, start:end].shape
+        assert mx.allclose(logits, full[:, start:end], atol=0.05, rtol=0.05).item()
+        start = end
 
 
 def test_unknown_checkpoint_rejected():
