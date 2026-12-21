@@ -24,6 +24,18 @@ class DigitTokenizer:
         return [int(c) for c in prompt]
 
 
+class CountingCache(TinyKvFullCache):
+    """Count every release call, even if the underlying cache is already empty."""
+
+    def __init__(self):
+        super().__init__()
+        self.release_count = 0
+
+    def release(self):
+        self.release_count += 1
+        super().release()
+
+
 class CountingModel:
     """Each token predicts the next digit, ending at 9."""
 
@@ -35,9 +47,15 @@ class CountingModel:
         self.allocated = []
 
     def create_kv_cache(self):
-        layers = [TinyKvFullCache() for _ in range(self.num_hidden_layers)]
+        layers = [CountingCache() for _ in range(self.num_hidden_layers)]
         self.allocated.extend(layers)
         return layers
+
+    def assert_released_once(self):
+        assert self.allocated
+        for layer in self.allocated:
+            assert layer.release_count == 1
+            assert layer.offset == 0 and layer.key_values is None
 
     def __call__(self, inputs, offsets, cache, *, logits_to_keep):
         assert logits_to_keep == 1
@@ -104,7 +122,7 @@ def test_requests_keep_their_offsets_as_neighbors_leave_and_join():
         ([4, 8], [3, 1]),  # second request finishes
         ([5, 7], [4, 1]),  # third request reuses the slot
     ]
-    assert all(c.offset == 0 and c.key_values is None for c in model.allocated)
+    model.assert_released_once()
 
 
 def test_pending_request_prefills_once_even_when_queue_is_empty():
@@ -123,7 +141,7 @@ def test_stop_at_eos_or_total_length(prompt, expected, steps):
     result = batch_generate(model, DigitTokenizer(), [prompt], max_seq_len=3)
     assert result == [(0, expected)]
     assert len(model.steps) == steps
-    assert all(c.key_values is None for c in model.allocated)
+    model.assert_released_once()
 
 
 def test_reject_oversized_prompt_before_allocating_request_cache():
@@ -131,3 +149,57 @@ def test_reject_oversized_prompt_before_allocating_request_cache():
     with pytest.raises(ValueError, match="max_seq_len"):
         batch_generate(model, DigitTokenizer(), ["123"], max_seq_len=2)
     assert not model.allocated and not model.prefills
+
+
+def test_failed_detokenizer_setup_allocates_no_cache(monkeypatch):
+    model = CountingModel()
+
+    def fail_init(self, tokenizer):
+        raise RuntimeError("detokenizer setup failed")
+
+    monkeypatch.setattr(DigitDecoder, "__init__", fail_init)
+    with pytest.raises(RuntimeError, match="detokenizer setup failed"):
+        batch_generate(model, DigitTokenizer(), ["1"])
+    assert not model.allocated
+
+
+def test_partial_admission_releases_pending_and_active_layers_once(monkeypatch):
+    model = CountingModel()
+    error = RuntimeError("interrupted admission")
+    add = BatchingKvCache.add_request
+    batches = []
+
+    def interrupt_after_first_layer(batch, cache, slot):
+        add(batch, cache, slot)
+        if slot == 0:
+            batches.append(batch)
+        else:
+            # One layer is referenced by both pending and the new slot.
+            raise error
+
+    monkeypatch.setattr(BatchingKvCache, "add_request", interrupt_after_first_layer)
+    with pytest.raises(RuntimeError) as caught:
+        batch_generate(model, DigitTokenizer(), ["8", "1", "23"], batch_size=2)
+
+    assert caught.value is error
+    assert len(model.allocated) == 3 * model.num_hidden_layers
+    model.assert_released_once()
+    assert all(batch.slots == [None, None] for batch in batches)
+
+
+def test_decode_error_releases_active_and_unfinished_prefill(monkeypatch):
+    model = CountingModel()
+    update = BatchingKvCache.update_and_fetch
+
+    def fail_during_second_decode(batch, *args, **kwargs):
+        if len(model.steps) == 2:
+            raise RuntimeError("decode failed during chunked prefill")
+        return update(batch, *args, **kwargs)
+
+    monkeypatch.setattr(BatchingKvCache, "update_and_fetch", fail_during_second_decode)
+    with pytest.raises(RuntimeError, match="decode failed during chunked prefill"):
+        batch_generate(
+            model, DigitTokenizer(), ["1", "234"], batch_size=1, prefill_step=2
+        )
+    assert model.prefills == [[1], [2, 3]]
+    model.assert_released_once()

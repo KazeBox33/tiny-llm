@@ -35,7 +35,6 @@ class Request:
             )
 
         self.prompt = prompt
-        self.kv_cache = model.create_kv_cache()
         self.model = model
         detokenizer = tokenizer.detokenizer
         if isinstance(detokenizer, BPEStreamingDetokenizer):
@@ -54,6 +53,8 @@ class Request:
         self.next_token = None
         self.offset = 0
         self.prompt_idx = prompt_idx
+        # Allocate last so initialization errors cannot strand a cache.
+        self.kv_cache = model.create_kv_cache()
 
     def try_prefill(self):
         """Advance one prompt chunk, yielding to active decodes between chunks."""
@@ -154,54 +155,73 @@ def batch_generate(
     progress_cnt = 0
     start_time = datetime.now()
 
-    while next_idx < len(prompts) or pending is not None or any(decode_requests):
-        # Keep the same pending request across chunks and while waiting for a slot.
-        if pending is None and next_idx < len(prompts):
-            pending = Request(
-                model,
-                tokenizer,
-                prompts[next_idx],
-                prefill_max_step=prefill_step,
-                prompt_idx=next_idx,
-                max_seq_len=max_seq_len,
+    try:
+        while next_idx < len(prompts) or pending is not None or any(decode_requests):
+            # Keep the same pending request across chunks and while waiting for a slot.
+            if pending is None and next_idx < len(prompts):
+                pending = Request(
+                    model,
+                    tokenizer,
+                    prompts[next_idx],
+                    prefill_max_step=prefill_step,
+                    prompt_idx=next_idx,
+                    max_seq_len=max_seq_len,
+                )
+                next_idx += 1
+
+            if pending is not None:
+                if not pending.is_prefill_done:
+                    pending.try_prefill()
+
+                if pending.is_done:
+                    result.append((pending.prompt_idx, pending.text()))
+                    for layer_cache in pending.kv_cache:
+                        layer_cache.release()
+                    pending = None
+                elif pending.is_prefill_done and None in decode_requests:
+                    slot = decode_requests.index(None)
+                    for batch, layer_cache in zip(
+                        kv_cache, pending.kv_cache, strict=True
+                    ):
+                        batch.add_request(layer_cache, slot)
+                    decode_requests[slot] = pending
+                    pending = None
+
+            if any(decode_requests):
+                # Keep the same row for each request across every layer. Idle rows are masked.
+                tokens = [req.next_token if req else 0 for req in decode_requests]
+                offsets = [req.offset if req else 0 for req in decode_requests]
+                inputs = mx.array(tokens, dtype=mx.int32)[:, None]
+                predictions = _step(model, inputs, offsets, kv_cache).tolist()
+
+                for slot, req in enumerate(decode_requests):
+                    if req is None:
+                        continue
+                    req.decode_done(predictions[slot])
+                    if req.is_done:
+                        for batch in kv_cache:
+                            batch.remove_request(slot)
+                        result.append((req.prompt_idx, req.text()))
+                        decode_requests[slot] = None
+
+            _print_progress(
+                decode_requests,
+                pending,
+                len(prompts) - next_idx,
+                progress_cnt,
+                start_time,
             )
-            next_idx += 1
-
+            progress_cnt += 1
+    finally:
+        # Admission may stop after only some layers have entered the new slot.
+        unassigned = {}
         if pending is not None:
-            if not pending.is_prefill_done:
-                pending.try_prefill()
-
-            if pending.is_done:
-                result.append((pending.prompt_idx, pending.text()))
-                for layer_cache in pending.kv_cache:
-                    layer_cache.release()
-                pending = None
-            elif pending.is_prefill_done and None in decode_requests:
-                slot = decode_requests.index(None)
-                for batch, layer_cache in zip(kv_cache, pending.kv_cache, strict=True):
-                    batch.add_request(layer_cache, slot)
-                decode_requests[slot] = pending
-                pending = None
-
-        if any(decode_requests):
-            # Keep the same row for each request across every layer. Idle rows are masked.
-            tokens = [req.next_token if req else 0 for req in decode_requests]
-            offsets = [req.offset if req else 0 for req in decode_requests]
-            inputs = mx.array(tokens, dtype=mx.int32)[:, None]
-            predictions = _step(model, inputs, offsets, kv_cache).tolist()
-
-            for slot, req in enumerate(decode_requests):
-                if req is None:
-                    continue
-                req.decode_done(predictions[slot])
-                if req.is_done:
-                    for batch in kv_cache:
-                        batch.remove_request(slot)
-                    result.append((req.prompt_idx, req.text()))
-                    decode_requests[slot] = None
-
-        _print_progress(
-            decode_requests, pending, len(prompts) - next_idx, progress_cnt, start_time
-        )
-        progress_cnt += 1
+            unassigned = {id(layer): layer for layer in pending.kv_cache}
+        for batch in kv_cache:
+            for slot, layer in enumerate(batch.slots):
+                if layer is not None:
+                    batch.remove_request(slot)
+                    unassigned.pop(id(layer), None)
+        for layer in unassigned.values():
+            layer.release()
     return result
