@@ -23,7 +23,8 @@ def test_kv_cache_first_write():
     assert mx.array_equal(k, key).item()
     assert mx.array_equal(v, value).item()
 
-    cached_key, cached_value = cache.key_values
+    assert cache.allocated_capacity == 256
+    cached_key, cached_value = cache._logical_key_values()
     assert mx.array_equal(cached_key, key).item()
     assert mx.array_equal(cached_value, value).item()
 
@@ -35,7 +36,7 @@ def test_kv_cache_append_preserves_history():
     cache.update_and_fetch(key, value)
 
     for new_length in (1, 2):
-        previous_key, previous_value = cache.key_values
+        previous_key, previous_value = cache._logical_key_values()
         previous_length = cache.offset
         new_key = mx.full((1, 2, new_length, 4), 2, dtype=mx.bfloat16)
         new_value = mx.full((1, 2, new_length, 4), 3, dtype=mx.bfloat16)
@@ -51,7 +52,7 @@ def test_kv_cache_append_preserves_history():
         assert mx.array_equal(k[:, :, previous_length:, :], new_key).item()
         assert mx.array_equal(v[:, :, previous_length:, :], new_value).item()
 
-        cached_key, cached_value = cache.key_values
+        cached_key, cached_value = cache._logical_key_values()
         assert mx.array_equal(cached_key, k).item()
         assert mx.array_equal(cached_value, v).item()
 
@@ -141,30 +142,27 @@ def _movement_counts(cache):
 @pytest.mark.parametrize(
     "dtype,bytes_per_element", [(mx.float32, 4), (mx.bfloat16, 2)], ids=["f32", "bf16"]
 )
-@pytest.mark.parametrize("capacity", [None, 8], ids=["concat", "bounded"])
+@pytest.mark.parametrize("capacity", [None, 8], ids=["chunked", "bounded"])
 def test_cache_movement_counters_follow_the_update_path(
     device, dtype, bytes_per_element, capacity
 ):
     with mx.stream(device):
-        cache = TinyKvFullCache(capacity=capacity)
+        cache = TinyKvFullCache(capacity=capacity, growth_step=4)
         assert _movement_counts(cache) == (0, 0, 0, 0)
         token_bytes = 2 * 1 * 2 * 4 * bytes_per_element
-        for length, total_length, copied_tokens in ((3, 3, 0), (1, 4, 3), (2, 6, 7)):
+        for length, total_length, copied_tokens in ((3, 3, 0), (1, 4, 0), (2, 6, 4)):
             key = mx.zeros((1, 2, length, 4), dtype=dtype)
             value = mx.ones((1, 2, length, 4), dtype=dtype)
             cache.update_and_fetch(key, value)
-            if capacity is None:
-                copied_bytes = copied_tokens * token_bytes
-                assert _movement_counts(cache) == (
-                    copied_bytes, copied_bytes, 0, copied_bytes
-                )
-            else:
-                assert _movement_counts(cache) == (0, 0, total_length * token_bytes, 0)
+            copied_bytes = copied_tokens * token_bytes
+            assert _movement_counts(cache) == (
+                copied_bytes, copied_bytes, total_length * token_bytes, copied_bytes
+            )
         mx.eval(*cache.key_values)
 
 
 @pytest.mark.parametrize("device", [mx.cpu, mx.gpu], ids=["cpu", "gpu"])
-@pytest.mark.parametrize("capacity", [None, 8], ids=["concat", "bounded"])
+@pytest.mark.parametrize("capacity", [None, 8], ids=["chunked", "bounded"])
 def test_rewind_overwrites_the_discarded_suffix(device, capacity):
     with mx.stream(device):
         cache = TinyKvFullCache(capacity=capacity)
@@ -183,8 +181,7 @@ def test_rewind_overwrites_the_discarded_suffix(device, capacity):
         assert mx.array_equal(retained_key, key[:, :, :5]).item()
         assert mx.array_equal(retained_value, value[:, :, :5]).item()
         assert _movement_counts(cache) == previous_counts
-        if capacity is not None:
-            assert cache.key_values is previous_storage
+        assert cache.key_values is previous_storage
 
         new_key = mx.full((1, 2, 1, 4), 200, dtype=mx.bfloat16)
         new_value = mx.full((1, 2, 1, 4), 250, dtype=mx.bfloat16)
@@ -200,7 +197,7 @@ def test_rewind_overwrites_the_discarded_suffix(device, capacity):
 
 
 @pytest.mark.parametrize("device", [mx.cpu, mx.gpu], ids=["cpu", "gpu"])
-@pytest.mark.parametrize("capacity", [None, 8], ids=["concat", "bounded"])
+@pytest.mark.parametrize("capacity", [None, 8], ids=["chunked", "bounded"])
 @pytest.mark.parametrize("operation", ["reset", "rewind_all", "release"])
 def test_cache_cleanup_keeps_lifetime_counters(device, capacity, operation):
     with mx.stream(device):
@@ -220,11 +217,11 @@ def test_cache_cleanup_keeps_lifetime_counters(device, capacity, operation):
             cache.rewind(6)
         assert cache.offset == 0
         assert _movement_counts(cache) == previous_counts
-        if capacity is None or operation == "release":
+        if operation == "release":
             assert cache.key_values is None
         else:
             assert cache.key_values is previous_storage
-            assert cache.key_values[0].shape == (1, 1, 8, 2)
+            assert cache.allocated_capacity == (capacity or 256)
         cache.rewind(0)
 
         replacement_key = mx.full((1, 1, 1, 2), 42, dtype=mx.float32)
@@ -236,16 +233,13 @@ def test_cache_cleanup_keeps_lifetime_counters(device, capacity, operation):
         assert actual_key.shape == actual_value.shape == (1, 1, 1, 2)
         assert mx.array_equal(actual_key, replacement_key).item()
         assert mx.array_equal(actual_value, replacement_value).item()
-        if capacity is None:
-            assert _movement_counts(cache) == previous_counts
-        else:
-            old_copy, old_growth, old_writes, old_legacy = previous_counts
-            assert _movement_counts(cache) == (
-                old_copy, old_growth, old_writes + 16, old_legacy
-            )
+        old_copy, old_growth, old_writes, old_legacy = previous_counts
+        assert _movement_counts(cache) == (
+            old_copy, old_growth, old_writes + 16, old_legacy
+        )
 
 
-@pytest.mark.parametrize("capacity", [None, 8], ids=["concat", "bounded"])
+@pytest.mark.parametrize("capacity", [None, 8], ids=["chunked", "bounded"])
 @pytest.mark.parametrize("length", [-1, 4, True, 1.5])
 def test_invalid_rewind_does_not_change_the_cache(capacity, length):
     cache = TinyKvFullCache(capacity=capacity)

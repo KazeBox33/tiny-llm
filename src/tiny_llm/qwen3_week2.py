@@ -289,7 +289,7 @@ class Qwen3ModelWeek2:
     ):
         if checkpoint is None:
             # The batch model needs the finished Week 2 path with per-request RoPE.
-            checkpoint = "tiled-prefill" if use_mlx_quantized_linear else "quantized-matvec"
+            checkpoint = "tiled-prefill"
         if checkpoint not in WEEK2_CHECKPOINT_FEATURES:
             raise ValueError(f"unknown Week 2 checkpoint {checkpoint!r}")
         self.checkpoint = checkpoint

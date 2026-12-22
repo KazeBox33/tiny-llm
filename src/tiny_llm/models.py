@@ -21,11 +21,10 @@ def dispatch_model(model_name: str, mlx_model, week: int, **kwargs):
 def dispatch_week3_batch_model(
     model_name: str, mlx_model, *, enable_flash_attn: bool = False
 ) -> Qwen3ModelWeek2:
-    """Keep Week 2's dense cache and fused kernels; use MLX only for projections."""
+    """Reuse Week 2's dense cache and packed projection kernels for batching."""
     return dispatch_model(
         model_name,
         mlx_model,
         week=2,
-        use_mlx_quantized_linear=True,
         enable_flash_attn=enable_flash_attn,
     )

@@ -73,11 +73,11 @@ def test_checkpoint_routes_all_projections_and_matches_mlx(tied, checkpoint):
 
 
 @pytest.mark.parametrize("tied", [True, False])
-def test_week3_batch_model_only_delegates_projections_to_mlx(tied):
+def test_week3_batch_model_keeps_week2_packed_projections(tied):
     reference = tiny_reference(tied=tied)
     model = dispatch_week3_batch_model("qwen3-0.6b", reference)
     assert model.checkpoint == "tiled-prefill"
-    assert Qwen3ModelWeek2(reference).checkpoint == "quantized-matvec"
+    assert Qwen3ModelWeek2(reference).checkpoint == model.checkpoint
 
     # Slot 0 has a prefix, slot 1 is idle, and slot 2 just joined.
     caches = [BatchingKvCache(3) for _ in model.layers_inner]
@@ -88,13 +88,13 @@ def test_week3_batch_model_only_delegates_projections_to_mlx(tied):
         batch.add_request(right, 2)
 
     with (
-        patch.object(mx, "quantized_matmul", wraps=mx.quantized_matmul) as mlx_op,
-        patch.object(tiny_llm_ext, "quantized_matmul", side_effect=AssertionError("unexpected W4 kernel")),
+        patch.object(mx, "quantized_matmul", side_effect=AssertionError("unexpected MLX projection")),
+        patch.object(tiny_llm_ext, "quantized_matmul", wraps=tiny_llm_ext.quantized_matmul) as packed_op,
         patch.object(tiny_llm_ext, "rope", wraps=tiny_llm_ext.rope) as rope,
     ):
         actual = model(mx.array([[3], [0], [7]]), [2, 0, 0], caches)
         mx.eval(actual)
-    assert mlx_op.call_count == 7 * model.num_hidden_layers + 1
+    assert packed_op.call_count == 7 * model.num_hidden_layers + 1
     assert rope.call_count == 2 * model.num_hidden_layers
     for slot, ids in [(0, [1, 2, 3]), (2, [7])]:
         expected = model(mx.array([ids]), 0, model.create_kv_cache(), logits_to_keep=1)

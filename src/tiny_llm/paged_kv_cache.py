@@ -285,9 +285,6 @@ class TinyKvPagedCache(TinyKvCache):
     def materialize(self) -> None:
         self.pool.materialize()
 
-    def materialize(self):
-        pass
-
     def rewind(self, n: int):
         if type(n) is not int or not 0 <= n <= self.offset:
             raise ValueError("rewind length must be between zero and the cache length")

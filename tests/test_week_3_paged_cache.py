@@ -12,6 +12,31 @@ def _tokens(start, count):
     return keys, -keys
 
 
+def test_batch_shares_only_matching_layouts_across_layer_pools():
+    layouts = {}
+    metadata = []
+    for layer in range(3):
+        pool = TinyKvPagedPool(page_size=4)
+        if layer == 2:
+            # A separate request already owns page zero in just this layer.
+            blocker = TinyKvPagedCache(pool)
+            blocker.update_and_fetch_paged(*_tokens(90, 1))
+        batch = BatchingKvCache(2)
+        batch.add_request(TinyKvPagedCache(pool), 1)
+        keys = mx.full((2, 1, 1, 1), layer + 1, dtype=mx.bfloat16)
+        metadata.append(batch.update_and_fetch_paged(keys, -keys, layouts=layouts))
+
+    first, same, different = metadata
+    assert first.block_table is same.block_table
+    assert first.context_lens is same.context_lens
+    assert first.block_table.tolist() == [[-1], [0]]
+    assert different.block_table.tolist() == [[-1], [1]]
+    assert different.context_lens.tolist() == [0, 1]
+    for layer, meta in enumerate(metadata):
+        page = meta.block_table[1, 0].item()
+        assert meta.key_pages[page, 0, 0, 0].item() == layer + 1
+
+
 @pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
 def test_cross_page_append_updates_existing_buffers_for_all_heads(dtype):
     pool = TinyKvPagedPool(page_size=4)

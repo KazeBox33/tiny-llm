@@ -2,16 +2,14 @@ from typing import Any
 
 import mlx.core as mx
 
-from .attention import scaled_dot_product_attention_grouped
-from .basics import silu
+from .attention import paged_attention, scaled_dot_product_attention_grouped
 from .embedding import QuantizedEmbedding
-from .kv_cache import TinyKvCache
-from .layer_norm import RMSNorm
+from .kv_cache import BatchingKvCache, TinyKvCache
 from .moe import Moe
 from .paged_kv_cache import TinyKvPagedCache, TinyKvPagedPool
-from .positional_encoding import RoPE
 from .qwen3_week2 import ProjectionWeight, _project
 from .quantize import QuantizedWeights
+from .week2_kernels import FastRMSNorm, FastRoPE, swiglu
 
 
 class Qwen3MultiHeadAttention:
@@ -38,9 +36,9 @@ class Qwen3MultiHeadAttention:
         self.head_dim = head_dim
         self.scale = head_dim**-0.5
         self.wq, self.wk, self.wv, self.wo = wq, wk, wv, wo
-        self.q_norm = RMSNorm(head_dim, q_norm, eps=rms_norm_eps)
-        self.k_norm = RMSNorm(head_dim, k_norm, eps=rms_norm_eps)
-        self.rope = RoPE(head_dim, max_seq_len, theta, traditional=False)
+        self.q_norm = FastRMSNorm(head_dim, q_norm, eps=rms_norm_eps)
+        self.k_norm = FastRMSNorm(head_dim, k_norm, eps=rms_norm_eps)
+        self.rope = FastRoPE(head_dim, max_seq_len, theta, traditional=False)
         self.use_paged_attention = use_paged_attention
 
     def __call__(
@@ -49,38 +47,53 @@ class Qwen3MultiHeadAttention:
         offsets: int | list[int] | mx.array,
         cache: TinyKvCache,
         mask: mx.array | str | None = None,
+        layouts: dict | None = None,
     ) -> mx.array:
-        if self.use_paged_attention:
-            raise NotImplementedError(
-                "direct paged attention is implemented in Week 3 Day 4"
-            )
-
         batch, length, _ = x.shape
         q = _project(x, self.wq).reshape(batch, length, self.num_heads, self.head_dim)
-        k = _project(x, self.wk).reshape(batch, length, self.num_kv_heads, self.head_dim)
-        v = _project(x, self.wv).reshape(batch, length, self.num_kv_heads, self.head_dim)
+        k = _project(x, self.wk).reshape(
+            batch, length, self.num_kv_heads, self.head_dim
+        )
+        v = _project(x, self.wv).reshape(
+            batch, length, self.num_kv_heads, self.head_dim
+        )
 
         q = self.q_norm(q)
         k = self.k_norm(k)
-        if isinstance(offsets, int):
-            offsets = slice(offsets, offsets + length)
-        else:
-            offsets = [slice(offset, offset + length) for offset in offsets]
         q = self.rope(q, offsets)
         k = self.rope(k, offsets)
 
         q = q.transpose(0, 2, 1, 3)
         k = k.transpose(0, 2, 1, 3)
         v = v.transpose(0, 2, 1, 3)
-        k, v, _, mask = cache.update_and_fetch(k, v, mask_length=length, mask=mask)
-
-        out = scaled_dot_product_attention_grouped(
-            q.astype(mx.float32),
-            k.astype(mx.float32),
-            v.astype(mx.float32),
-            scale=self.scale,
-            mask=mask,
-        ).astype(x.dtype)
+        if self.use_paged_attention:
+            if not hasattr(cache, "update_and_fetch_paged"):
+                raise TypeError("paged attention requires a paged KV cache")
+            if isinstance(cache, BatchingKvCache):
+                metadata = cache.update_and_fetch_paged(
+                    k, v, mask_length=length, mask=mask, layouts=layouts
+                )
+            else:
+                metadata = cache.update_and_fetch_paged(k, v, mask_length=length, mask=mask)
+            out = paged_attention(
+                q,
+                metadata.key_pages,
+                metadata.value_pages,
+                metadata.block_table,
+                metadata.context_lens,
+                metadata.page_size,
+                scale=self.scale,
+                mask=metadata.mask,
+            ).astype(x.dtype)
+        else:
+            k, v, _, mask = cache.update_and_fetch(k, v, mask_length=length, mask=mask)
+            out = scaled_dot_product_attention_grouped(
+                q.astype(mx.float32),
+                k.astype(mx.float32),
+                v.astype(mx.float32),
+                scale=self.scale,
+                mask=mask,
+            ).astype(x.dtype)
         out = out.transpose(0, 2, 1, 3).reshape(
             batch, length, self.num_heads * self.head_dim
         )
@@ -105,7 +118,7 @@ class Qwen3MLP:
     def __call__(self, x: mx.array) -> mx.array:
         gate = _project(x, self.w_gate)
         up = _project(x, self.w_up)
-        return _project(silu(gate) * up, self.w_down)
+        return _project(swiglu(gate, up), self.w_down)
 
 
 class Qwen3TransformerBlock:
@@ -129,7 +142,7 @@ class Qwen3TransformerBlock:
         theta: int = 1000000,
         use_paged_attention: bool = True,
     ):
-        self.input_layernorm = RMSNorm(hidden_size, w_input_layernorm, eps=rms_norm_eps)
+        self.input_layernorm = FastRMSNorm(hidden_size, w_input_layernorm, eps=rms_norm_eps)
         self.self_attn = Qwen3MultiHeadAttention(
             hidden_size=hidden_size,
             num_heads=num_attention_heads,
@@ -146,7 +159,7 @@ class Qwen3TransformerBlock:
             rms_norm_eps=rms_norm_eps,
             use_paged_attention=use_paged_attention,
         )
-        self.post_attention_layernorm = RMSNorm(
+        self.post_attention_layernorm = FastRMSNorm(
             hidden_size, w_post_attention_layernorm, eps=rms_norm_eps
         )
         self.mlp = mlp
@@ -157,8 +170,11 @@ class Qwen3TransformerBlock:
         offset: int | list[int] | mx.array,
         cache: TinyKvCache,
         mask: mx.array | str | None = None,
+        layouts: dict | None = None,
     ) -> mx.array:
-        h = x + self.self_attn(self.input_layernorm(x), offset, cache, mask=mask)
+        h = x + self.self_attn(
+            self.input_layernorm(x), offset, cache, mask=mask, layouts=layouts
+        )
         return h + self.mlp(self.post_attention_layernorm(h))
 
 
@@ -176,7 +192,7 @@ class Qwen3ModelWeek3:
         mlx_model: Any,
         page_size: int = 128,
         enable_paged_attention: bool = True,
-        use_mlx_quantized_linear: bool = True,
+        use_mlx_quantized_linear: bool = False,
     ):
         args = mlx_model.args
         self.num_hidden_layers = args.num_hidden_layers
@@ -189,17 +205,19 @@ class Qwen3ModelWeek3:
 
         def model_weight(layer: Any) -> QuantizedWeights:
             return QuantizedWeights.from_mlx_layer(
-                layer, use_mlx_quantized_linear=use_mlx_quantized_linear
+                layer,
+                use_simdgroup_matmul=True,
+                use_mlx_quantized_linear=use_mlx_quantized_linear,
             )
 
         self.page_pools = [
-            TinyKvPagedPool(page_size=page_size)
-            for _ in range(self.num_hidden_layers)
+            TinyKvPagedPool(page_size=page_size) for _ in range(self.num_hidden_layers)
         ]
         self.embedding = QuantizedEmbedding(
             vocab_size=self.vocab_size,
             embedding_dim=self.hidden_size,
             weight=model_weight(mlx_model.model.embed_tokens),
+            use_custom_kernel=True,
         )
         self.layers_inner = []
         for i in range(self.num_hidden_layers):
@@ -247,7 +265,7 @@ class Qwen3ModelWeek3:
                 )
             )
 
-        self.norm = RMSNorm(
+        self.norm = FastRMSNorm(
             self.hidden_size,
             weight=mlx_model.model.norm.weight,
             eps=args.rms_norm_eps,
@@ -280,9 +298,11 @@ class Qwen3ModelWeek3:
                     )
 
         h = self.embedding(inputs)
+        offset = FastRoPE.prepare_offsets(offset, inputs.shape[0])
         mask = "causal" if inputs.shape[-1] > 1 else None
+        layouts = {}
         for layer, layer_cache in zip(self.layers_inner, cache, strict=True):
-            h = layer(h, offset, layer_cache, mask=mask)
+            h = layer(h, offset, layer_cache, mask=mask, layouts=layouts)
 
         if logits_to_keep is not None:
             h = h[:, -logits_to_keep:, :]
