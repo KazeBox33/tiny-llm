@@ -12,7 +12,7 @@ using namespace nb::literals;
 NB_MODULE(_ext, m) { //创建python模块
     m.doc() = "tiny-llm extensions for MLX";
 
-    m.def("load_library", &tiny_llm_ext::load_library, "device"_a, "path"_a);
+    m.def("load_library", &tiny_llm_ext::load_library, "path"_a);
     m.def("rms_norm", &tiny_llm_ext::rms_norm, "x"_a, "weight"_a, "eps"_a, "stream"_a = nb::none());
     m.def("rope", &tiny_llm_ext::rope, "x"_a, "offsets"_a, "dims"_a, "base"_a,
           "traditional"_a = false, "stream"_a = nb::none());

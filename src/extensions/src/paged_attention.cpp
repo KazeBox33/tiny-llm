@@ -45,7 +45,7 @@ void PagedCacheUpdate::eval_gpu(const std::vector<mx::array>& inputs, std::vecto
     auto& device = mx::metal::device(stream().device);
     const char* name = pages.dtype() == mx::bfloat16 ? "paged_cache_update_bf16" : "paged_cache_update_f32";
     auto kernel = device.get_kernel(name, device.get_library("tiny_llm_ext"));
-    auto& encoder = device.get_command_encoder(stream().index);
+    auto& encoder = mx::metal::get_command_encoder(stream());
     encoder.set_compute_pipeline_state(kernel);
     encoder.set_input_array(values, 0);
     encoder.set_output_array(out, 1);

@@ -101,7 +101,6 @@ def _prepare_dense_attention_inputs(
         raise ValueError("incompatible grouped-query attention shapes")
     if mask is not None and not isinstance(mask, (str, mx.array)):
         raise ValueError("expected a causal or additive attention mask")
->>>>>>> fa43164 (Implement Week 2 Day 6 tiled BF16 prefill attention with online softmax)
     if isinstance(mask, str) and mask != "causal":
         raise ValueError(f"unsupported attention mask: {mask}")
 

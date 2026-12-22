@@ -7,6 +7,7 @@ from .basics import silu
 from .embedding import QuantizedEmbedding
 from .kv_cache import TinyKvCache
 from .layer_norm import RMSNorm
+from .moe import Moe
 from .paged_kv_cache import TinyKvPagedCache, TinyKvPagedPool
 from .positional_encoding import RoPE
 from .qwen3_week2 import ProjectionWeight, _project
@@ -114,7 +115,6 @@ class Qwen3TransformerBlock:
         num_kv_heads: int,
         hidden_size: int,
         head_dim: int,
-        intermediate_size: int,
         rms_norm_eps: float,
         wq: ProjectionWeight,
         wk: ProjectionWeight,
@@ -122,11 +122,9 @@ class Qwen3TransformerBlock:
         wo: ProjectionWeight,
         q_norm: mx.array,
         k_norm: mx.array,
-        w_gate: ProjectionWeight,
-        w_up: ProjectionWeight,
-        w_down: ProjectionWeight,
         w_input_layernorm: mx.array,
         w_post_attention_layernorm: mx.array,
+        mlp: Qwen3MLP | Moe,
         max_seq_len: int = 32768,
         theta: int = 1000000,
         use_paged_attention: bool = True,
@@ -151,7 +149,7 @@ class Qwen3TransformerBlock:
         self.post_attention_layernorm = RMSNorm(
             hidden_size, w_post_attention_layernorm, eps=rms_norm_eps
         )
-        self.mlp = Qwen3MLP(hidden_size, intermediate_size, w_gate, w_up, w_down)
+        self.mlp = mlp
 
     def __call__(
         self,
@@ -162,6 +160,14 @@ class Qwen3TransformerBlock:
     ) -> mx.array:
         h = x + self.self_attn(self.input_layernorm(x), offset, cache, mask=mask)
         return h + self.mlp(self.post_attention_layernorm(h))
+
+
+def is_qwen3_moe_sparse_layer(args: Any, layer_idx: int) -> bool:
+    return (
+        getattr(args, "num_experts", 0) > 0
+        and layer_idx not in getattr(args, "mlp_only_layers", [])
+        and (layer_idx + 1) % getattr(args, "decoder_sparse_step", 1) == 0
+    )
 
 
 class Qwen3ModelWeek3:
@@ -198,25 +204,43 @@ class Qwen3ModelWeek3:
         self.layers_inner = []
         for i in range(self.num_hidden_layers):
             source = mlx_model.model.layers[i]
+            wq = model_weight(source.self_attn.q_proj)
+            wk = model_weight(source.self_attn.k_proj)
+            wv = model_weight(source.self_attn.v_proj)
+            wo = model_weight(source.self_attn.o_proj)
+            if is_qwen3_moe_sparse_layer(args, i):
+                mlp = Moe(
+                    w_router=model_weight(source.mlp.gate),
+                    w_gate=model_weight(source.mlp.switch_mlp.gate_proj),
+                    w_up=model_weight(source.mlp.switch_mlp.up_proj),
+                    w_down=model_weight(source.mlp.switch_mlp.down_proj),
+                    num_experts_per_tok=args.num_experts_per_tok,
+                    norm_topk_prob=args.norm_topk_prob,
+                )
+            else:
+                mlp = Qwen3MLP(
+                    args.hidden_size,
+                    args.intermediate_size,
+                    model_weight(source.mlp.gate_proj),
+                    model_weight(source.mlp.up_proj),
+                    model_weight(source.mlp.down_proj),
+                )
             self.layers_inner.append(
                 Qwen3TransformerBlock(
                     num_attention_heads=args.num_attention_heads,
                     num_kv_heads=args.num_key_value_heads,
                     hidden_size=args.hidden_size,
                     head_dim=args.head_dim,
-                    intermediate_size=args.intermediate_size,
                     rms_norm_eps=args.rms_norm_eps,
-                    wq=model_weight(source.self_attn.q_proj),
-                    wk=model_weight(source.self_attn.k_proj),
-                    wv=model_weight(source.self_attn.v_proj),
-                    wo=model_weight(source.self_attn.o_proj),
+                    wq=wq,
+                    wk=wk,
+                    wv=wv,
+                    wo=wo,
                     q_norm=source.self_attn.q_norm.weight,
                     k_norm=source.self_attn.k_norm.weight,
-                    w_gate=model_weight(source.mlp.gate_proj),
-                    w_up=model_weight(source.mlp.up_proj),
-                    w_down=model_weight(source.mlp.down_proj),
                     w_input_layernorm=source.input_layernorm.weight,
                     w_post_attention_layernorm=source.post_attention_layernorm.weight,
+                    mlp=mlp,
                     max_seq_len=args.max_position_embeddings,
                     theta=args.rope_theta,
                     use_paged_attention=enable_paged_attention,

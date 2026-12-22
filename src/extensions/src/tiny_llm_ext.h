@@ -10,7 +10,7 @@ namespace mx = mlx::core;
 
 namespace tiny_llm_ext {
 
-void load_library(mx::Device d, const char *path);
+void load_library(const char *path);
 
 mx::array rms_norm(const mx::array& x, const mx::array& weight, float eps, mx::StreamOrDevice s = {});
 

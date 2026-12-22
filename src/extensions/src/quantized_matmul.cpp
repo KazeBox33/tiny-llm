@@ -246,7 +246,7 @@ void QuantizedMatmul::eval_gpu(
     }
     auto kernel = d.get_kernel(kernel_name, library);
 
-    auto &compute_encoder = d.get_command_encoder(s.index);
+    auto &compute_encoder = mx::metal::get_command_encoder(s);
     compute_encoder.set_compute_pipeline_state(kernel);
 
     compute_encoder.set_input_array(scales, 0);
