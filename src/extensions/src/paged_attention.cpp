@@ -120,9 +120,15 @@ void PagedAttention::eval_gpu(const std::vector<mx::array>& inputs,
     auto& device = mx::metal::device(stream().device);
     const bool vectorized = dim == 128 && q.dtype() == mx::bfloat16;
     const bool decode = length == 1;
-    const char* name = vectorized
-        ? (decode ? "paged_decode_128" : "paged_prefill_128")
-        : (q.dtype() == mx::bfloat16 ? "paged_attention_bf16" : "paged_attention_f32");
+    const bool tiled = vectorized && length > 8;
+    const char* name;
+    if (tiled) {
+        name = "paged_attention_mma_bf16_d128";
+    } else if (vectorized) {
+        name = decode ? "paged_decode_128" : "paged_prefill_128";
+    } else {
+        name = q.dtype() == mx::bfloat16 ? "paged_attention_bf16" : "paged_attention_f32";
+    }
     auto kernel = device.get_kernel(name, device.get_library("tiny_llm_ext"));
     auto& encoder = mx::metal::get_command_encoder(stream());
     encoder.set_compute_pipeline_state(kernel);
@@ -142,6 +148,11 @@ void PagedAttention::eval_gpu(const std::vector<mx::array>& inputs,
     encoder.set_bytes(num_heads_, 13);
     encoder.set_bytes(scale_, 14);
     encoder.set_bytes(page_count, 15);
+    if (tiled) {
+        // One 64-row query tile per head, eight query rows per SIMD group.
+        encoder.dispatch_threadgroups(MTL::Size(n, (length + 63) / 64, 1), MTL::Size(256, 1, 1));
+        return;
+    }
     if (!vectorized) {
         encoder.set_threadgroup_memory_length(((dim + 3) / 4) * 4 * sizeof(float), 0);
     }

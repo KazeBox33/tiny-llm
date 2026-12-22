@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include "cooperative_matrix.h"
 #include "mlx/backend/metal/kernels/utils.h"
 
 using namespace metal;
@@ -199,3 +200,143 @@ template <int Groups>
 
 instantiate_kernel("paged_decode_128", paged_attention_128, 8);
 instantiate_kernel("paged_prefill_128", paged_attention_128, 1);
+
+namespace paged_mma {
+constexpr constant uint D = 128, BQ = 64, BK = 32, Stride = D + 8;
+using Pair = vec<bfloat, 2>;
+using Fragment = simdgroup_matrix<bfloat, 8, 8>;
+using Chunk = tiny_llm::CooperativeTileLoader<bfloat>::Chunk;
+
+// Sixteen adjacent threads stage one KV row. Each thread handles two rows.
+inline void stage_kv(threadgroup bfloat* kt, threadgroup bfloat* vt,
+                     device const bfloat* keys, device const bfloat* values,
+                     device const int* table, uint start, uint live, uint page_size,
+                     uint kv_heads, uint kv_head, uint page_count, uint tid) {
+    const uint first_slot = start % page_size;
+    const bool single_page = first_slot + live <= page_size;
+    const uint first_id = uint(table[start / page_size]);
+    const uint col = (tid % 16) * 8;
+    for (uint row = tid / 16; row < BK; row += 16) {
+        const uint dst = row * Stride + col;
+        uint id = first_id, slot = first_slot + row;
+        if (!single_page && row < live) {
+            id = uint(table[(start + row) / page_size]);
+            slot = (start + row) % page_size;
+        }
+        if (row < live && id < page_count) {
+            const size_t src = ((size_t(id) * kv_heads + kv_head) * page_size + slot) * D + col;
+            *reinterpret_cast<threadgroup Chunk*>(kt + dst) = *reinterpret_cast<device const Chunk*>(keys + src);
+            *reinterpret_cast<threadgroup Chunk*>(vt + dst) = *reinterpret_cast<device const Chunk*>(values + src);
+        } else {
+            for (uint i = 0; i < 8; ++i) kt[dst + i] = vt[dst + i] = bfloat(0);
+        }
+    }
+}
+
+// Only the multiply needs matrix objects. Each lane owns two fragment elements.
+template <bool Transpose>
+inline float2 mma(Pair left, threadgroup const bfloat* right, float2 sum) {
+    Fragment a, b;
+    simdgroup_float8x8 c;
+    a.thread_elements()[0] = left.x;
+    a.thread_elements()[1] = left.y;
+    simdgroup_load(b, right, Stride, ulong2(0), Transpose);
+    c.thread_elements()[0] = sum.x;
+    c.thread_elements()[1] = sum.y;
+    simdgroup_multiply_accumulate(c, a, b, c);
+    return float2(c.thread_elements()[0], c.thread_elements()[1]);
+}
+}  // namespace paged_mma
+
+[[kernel]] void paged_attention_mma_bf16_d128(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* keys [[buffer(1)]],
+    device const bfloat* values [[buffer(2)]],
+    device const int* table [[buffer(3)]],
+    device const int* lengths [[buffer(4)]],
+    device bfloat* out [[buffer(5)]],
+    constant uint& length [[buffer(7)]],
+    constant uint& page_size [[buffer(9)]],
+    constant uint& width [[buffer(10)]],
+    constant uint& causal [[buffer(11)]],
+    constant uint& kv_heads [[buffer(12)]],
+    constant uint& heads [[buffer(13)]],
+    constant float& scale [[buffer(14)]],
+    constant uint& page_count [[buffer(15)]],
+    uint2 block [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    ushort group [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    using namespace paged_mma;
+    const uint batch = block.x / heads;
+    const uint kv_head = (block.x % heads) / (heads / kv_heads);
+    const uint context = lengths[batch];
+    const uint q0 = block.y * BQ;
+    const uint row = q0 + group * 8 + ((lane >> 1) & 3) + ((lane >> 2) & 4);
+    const uint col = (lane & 1) * 2 + ((lane >> 1) & 4);
+    const uint past = context > length ? context - length : 0;
+    const uint end = causal ? min(context, past + q0 + BQ) : context;
+    const uint visible = causal ? min(end, past + row + 1) : end;
+    const float scale2 = scale * M_LOG2E_F;
+    const size_t offset = (size_t(block.x) * length + row) * D + col;
+    threadgroup bfloat kt[BK * Stride], vt[BK * Stride];
+
+    Pair query[D / 8];
+    float2 acc[D / 8];
+    for (uint d = 0; d < D / 8; ++d) {
+        const size_t i = offset + d * 8;
+        query[d] = row < length ? Pair(q[i], q[i + 1]) : Pair(0);
+        acc[d] = 0.0f;
+    }
+    float m = -INFINITY, z = 0.0f;
+    for (uint start = 0; start < end; start += BK) {
+        stage_kv(kt, vt, keys, values, table + size_t(batch) * width, start,
+                 min(BK, end - start), page_size, kv_heads, kv_head, page_count, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float2 scores[BK / 8];
+        float local_max = -INFINITY;
+        for (uint j = 0; j < BK / 8; ++j) {
+            float2 s = 0.0f;
+            for (uint d = 0; d < D / 8; ++d)
+                s = mma<true>(query[d], kt + j * 8 * Stride + d * 8, s);
+            const uint key = start + j * 8 + col;
+            s *= scale2;
+            if (key >= visible) s.x = -INFINITY;
+            if (key + 1 >= visible) s.y = -INFINITY;
+            scores[j] = s;
+            local_max = max(local_max, max(s.x, s.y));
+        }
+
+        // Four lanes share a row; their lane IDs differ in bits 0 and 3.
+        local_max = max(local_max, simd_shuffle_xor(local_max, 1));
+        const float next = max(m, max(local_max, simd_shuffle_xor(local_max, 8)));
+        const float alpha = fast::exp2(m - next);
+        Pair weights[BK / 8];
+        float local_sum = 0.0f;
+        for (uint j = 0; j < BK / 8; ++j) {
+            const float2 p = fast::exp2(scores[j] - next);
+            local_sum += p.x + p.y;
+            weights[j] = Pair(p);
+        }
+        local_sum += simd_shuffle_xor(local_sum, 1);
+        z = z * alpha + (local_sum + simd_shuffle_xor(local_sum, 8));
+        m = next;
+        for (uint d = 0; d < D / 8; ++d) {
+            float2 sum = alpha * acc[d];
+            for (uint j = 0; j < BK / 8; ++j)
+                sum = mma<false>(weights[j], vt + j * 8 * Stride + d * 8, sum);
+            acc[d] = sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Padded query rows must still participate in every barrier above.
+    if (row >= length) return;
+    const float inv_z = z > 0.0f ? 1.0f / z : 0.0f;
+    for (uint d = 0; d < D / 8; ++d) {
+        const Pair result = Pair(acc[d] * inv_z);
+        out[offset + d * 8] = result.x;
+        out[offset + d * 8 + 1] = result.y;
+    }
+}
