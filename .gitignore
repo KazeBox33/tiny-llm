@@ -181,6 +181,8 @@ cython_debug/
 
 # Local measurement outputs. Keep benchmark runners and tests in source control.
 /benchmarks/
+/benchmark_results/**
+!/benchmark_results/*.py
 /project-notes/benchmarks/
 /week[0-9]*-day[0-9]*-*.json
 *.gputrace
