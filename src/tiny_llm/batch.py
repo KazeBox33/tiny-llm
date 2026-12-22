@@ -64,7 +64,9 @@ class Request:
         start = self.offset
         chunk = self.prefill_tokens[start : start + self.prefill_max_step]
         token = _step(self.model, chunk[None, :], [start], self.kv_cache)
-        for layer_cache in self.kv_cache:
+        # The last layer depends on all earlier layers. Evaluate it first so
+        # chunked prefill does not wait for a separate GPU submission per layer.
+        for layer_cache in reversed(self.kv_cache):
             layer_cache.materialize()
 
         self.offset += chunk.size

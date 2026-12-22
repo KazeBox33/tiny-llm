@@ -5,6 +5,9 @@ import pytest
 
 from tiny_llm.batch import Request, batch_generate
 from tiny_llm.kv_cache import BatchingKvCache, TinyKvFullCache
+from tiny_llm.paged_kv_cache import TinyKvPagedCache
+from tiny_llm.qwen3_week3 import Qwen3ModelWeek3
+from .test_week_2_model import tiny_reference
 
 
 class DigitDecoder:
@@ -34,6 +37,28 @@ class CountingCache(TinyKvFullCache):
     def release(self):
         self.release_count += 1
         super().release()
+
+
+def test_paged_scheduler_reuses_slots_without_dense_gather(monkeypatch):
+    model = Qwen3ModelWeek3(tiny_reference(head_dim=128), page_size=3)
+    tokenizer = DigitTokenizer()
+    tokenizer.eos_token_id = -1
+    prompts = ["12", "34567", "8", "234", "1234567"]
+
+    def forbid_gather(*args):
+        pytest.fail("paged prefill/decode must never reconstruct dense K/V")
+
+    monkeypatch.setattr(TinyKvPagedCache, "gather_dense", forbid_gather)
+    results = batch_generate(model, tokenizer, prompts, max_seq_len=8, batch_size=2, prefill_step=2)
+    assert sorted(idx for idx, _ in results) == list(range(len(prompts)))
+    for pool in model.page_pools:
+        assert pool.num_free_pages == pool.num_pages > 0
+        assert pool.reused_page_allocations > 0
+
+    # A request must produce the same tokens whether or not it has neighbors.
+    for idx, text in results:
+        single = batch_generate(model, tokenizer, [prompts[idx]], max_seq_len=8, batch_size=1, prefill_step=2)
+        assert single == [(0, text)]
 
 
 class CountingModel:
