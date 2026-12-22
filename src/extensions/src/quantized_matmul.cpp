@@ -3,6 +3,8 @@
 #include <stdexcept>
 
 #include <cstdint>
+#include <algorithm>
+#include <string>
 
 #include "mlx/backend/common/utils.h" 
 #include "mlx/backend/cpu/encoder.h"
@@ -75,6 +77,31 @@ mx::array quantized_matmul(
         std::make_shared<QuantizedMatmul>(stream, group_size, bits, transpose_b, use_simd),
         {scales, biases, a, b}
     );
+}
+
+mx::array quantized_embedding(const mx::array& indices, const mx::array& scales,
+                              const mx::array& biases, const mx::array& weight,
+                              int group_size, int bits, mx::StreamOrDevice s) {
+    if ((indices.dtype() != mx::int32 && indices.dtype() != mx::uint32) ||
+        weight.dtype() != mx::uint32 ||
+        (scales.dtype() != mx::float16 && scales.dtype() != mx::bfloat16) ||
+        biases.dtype() != scales.dtype()) {
+        throw std::invalid_argument("quantized_embedding: invalid index or weight dtype");
+    }
+    if (weight.ndim() != 2 || scales.ndim() != 2 || biases.shape() != scales.shape() ||
+        group_size != 128 || bits != 4) {
+        throw std::invalid_argument("quantized_embedding: expected 4-bit W4/G128 weights");
+    }
+    const int dim = weight.shape(1) * 8;
+    if (dim <= 0 || dim % group_size != 0 || scales.shape(0) != weight.shape(0) ||
+        scales.shape(1) != dim / group_size || weight.shape(0) <= 0) {
+        throw std::invalid_argument("quantized_embedding: incompatible weight and scale shapes");
+    }
+    auto out_shape = indices.shape();
+    out_shape.push_back(dim);
+    return mx::array(out_shape, scales.dtype(),
+                     std::make_shared<QuantizedEmbedding>(mx::to_stream(s)),
+                     {indices, scales, biases, weight});
 }
 
 template <typename T>
@@ -309,6 +336,50 @@ void QuantizedMatmul::eval_gpu(
     compute_encoder.dispatch_threadgroups(num_threadgroups, threads_per_threadgroup);
 #else
     throw std::runtime_error("QuantizedMatmul has no GPU implementation.");
+#endif
+}
+
+void QuantizedEmbedding::eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) {
+    throw std::runtime_error("quantized_embedding: Metal backend required");
+}
+
+void QuantizedEmbedding::eval_gpu(const std::vector<mx::array>& inputs,
+                                  std::vector<mx::array>& outputs) {
+#ifdef _METAL_
+    const auto& indices = inputs[0];
+    const auto& scales = inputs[1];
+    const auto& biases = inputs[2];
+    const auto& weight = inputs[3];
+    auto& out = outputs[0];
+    for (const auto& input : inputs) {
+        if (!input.flags().row_contiguous) {
+            throw std::invalid_argument("quantized_embedding: all inputs must be contiguous");
+        }
+    }
+    out.set_data(mx::allocator::malloc(out.nbytes()));
+    if (indices.size() == 0) return;
+    auto& device = mx::metal::device(stream().device);
+    const bool unsigned_indices = indices.dtype() == mx::uint32;
+    const char* dtype = out.dtype() == mx::float16 ? "f16" : "bf16";
+    const std::string kernel_name = std::string("quantized_embedding_w4a16_g128_") + dtype +
+        (unsigned_indices ? "_u32" : "_i32");
+    auto kernel = device.get_kernel(kernel_name, device.get_library("tiny_llm_ext"));
+    auto& encoder = mx::metal::get_command_encoder(stream());
+    encoder.set_compute_pipeline_state(kernel);
+    encoder.set_input_array(indices, 0);
+    encoder.set_input_array(scales, 1);
+    encoder.set_input_array(biases, 2);
+    encoder.set_input_array(weight, 3);
+    encoder.set_output_array(out, 4);
+    const int tokens = indices.size();
+    const int dim = out.shape().back();
+    encoder.set_bytes(tokens, 5);
+    encoder.set_bytes(dim, 6);
+    encoder.set_bytes(weight.shape(0), 7);
+    const int threads = std::min<int>(kernel->maxTotalThreadsPerThreadgroup(), 256);
+    encoder.dispatch_threads(MTL::Size(out.size(), 1, 1), MTL::Size(threads, 1, 1));
+#else
+    throw std::runtime_error("quantized_embedding: Metal backend required");
 #endif
 }
 

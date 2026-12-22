@@ -3,6 +3,41 @@
 #include "mlx/backend/metal/kernels/utils.h"
 #include "cooperative_matrix.h"
 
+template <typename T, typename IndexT>
+[[kernel]] void quantized_embedding_w4a16_g128(
+    device const IndexT* indices [[buffer(0)]],
+    device const T* scales [[buffer(1)]],
+    device const T* biases [[buffer(2)]],
+    device const uint32_t* weights [[buffer(3)]],
+    device T* out [[buffer(4)]],
+    constant const int& tokens [[buffer(5)]],
+    constant const int& dim [[buffer(6)]],
+    constant const int& vocab_size [[buffer(7)]],
+    uint index [[thread_position_in_grid]]) {
+    if (index >= uint(tokens * dim)) return;
+    constexpr uint32_t mask = 0xFu;
+    const int token = int(index / uint(dim));
+    const int column = int(index - uint(token * dim));
+    const int row = int(indices[token]);
+    if (row < 0 || row >= vocab_size) {
+        out[index] = T(0);
+        return;
+    }
+    const int packed_cols = dim / 8;
+    const int groups_per_row = dim / 128;
+    const uint32_t packed = weights[row * packed_cols + column / 8];
+    const int shift = (column % 8) * 4;
+    const float code = float((packed >> shift) & mask);
+    const float scale = float(scales[row * groups_per_row + column / 128]);
+    const float bias = float(biases[row * groups_per_row + column / 128]);
+    out[index] = T(code * scale + bias);
+}
+
+instantiate_kernel("quantized_embedding_w4a16_g128_f16_i32", quantized_embedding_w4a16_g128, half, int32_t);
+instantiate_kernel("quantized_embedding_w4a16_g128_bf16_i32", quantized_embedding_w4a16_g128, bfloat16_t, int32_t);
+instantiate_kernel("quantized_embedding_w4a16_g128_f16_u32", quantized_embedding_w4a16_g128, half, uint32_t);
+instantiate_kernel("quantized_embedding_w4a16_g128_bf16_u32", quantized_embedding_w4a16_g128, bfloat16_t, uint32_t);
+
 template <typename T>
 [[kernel]] void quantized_matmul_w4a16_g128(
     device const T* scales [[buffer(0)]],

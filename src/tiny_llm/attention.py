@@ -1,4 +1,5 @@
 import mlx.core as mx
+from extensions import tiny_llm_ext
 
 from .basics import softmax, linear
 import math 
@@ -131,9 +132,90 @@ def paged_attention(
     scale: float | None = None,
     mask: mx.array | str | None = None,
 ) -> mx.array:
-    """Attend to paged K/V storage without reconstructing a dense cache.
+    """Read paged K/V directly through the request-local block table."""
+    if query.ndim != 4:
+        raise ValueError("query must be 4D [B, H_q, L, D]")
+    if (
+        key_pages.ndim != 4
+        or value_pages.ndim != 4
+        or key_pages.shape != value_pages.shape
+    ):
+        raise ValueError("K/V pages must share shape [P, H_kv, page_size, D]")
+    if block_table.ndim != 2 or context_lens.ndim != 1:
+        raise ValueError("block_table and context_lens must have ranks 2 and 1")
+    if block_table.dtype != mx.int32 or context_lens.dtype != mx.int32:
+        raise ValueError("block_table and context_lens must be int32")
+    if type(page_size) is not int or page_size <= 0:
+        raise ValueError("page_size must be a positive integer")
+    if mask is not None and not (isinstance(mask, str) and mask == "causal"):
+        raise ValueError("paged attention supports only mask=None or mask='causal'")
 
-    Week 3 Day 4 owns the correctness-first decode and long-prefill paths for
-    both float32 and BF16. Day 5 optimizes the same public boundary.
-    """
-    pass
+    batch, query_heads, length, dim = query.shape
+    page_count, kv_heads, stored_page_size, page_dim = key_pages.shape
+    if (
+        min(
+            batch,
+            query_heads,
+            length,
+            dim,
+            page_count,
+            kv_heads,
+            stored_page_size,
+            page_dim,
+        )
+        <= 0
+    ):
+        raise ValueError("paged attention dimensions must be positive")
+    if query_heads % kv_heads != 0:
+        raise ValueError("query heads must be divisible by K/V heads")
+    if stored_page_size != page_size or page_dim != dim:
+        raise ValueError("page size or head dimension does not match query")
+    if block_table.shape[0] != batch or context_lens.shape[0] != batch:
+        raise ValueError("query and paged metadata batch sizes must match")
+    if block_table.shape[1] <= 0:
+        raise ValueError("block_table must contain at least one page slot")
+    if query.dtype != key_pages.dtype or query.dtype != value_pages.dtype:
+        raise ValueError("query and K/V pages must have the same dtype")
+    if query.dtype not in (mx.float32, mx.bfloat16):
+        raise ValueError("paged attention supports float32 or bfloat16 inputs")
+    if dim > 128:
+        raise ValueError("paged attention supports head dimensions up to 128")
+
+    # Validate page ownership and live lengths before passing metadata to Metal.
+    context_values = context_lens.tolist()
+    block_rows = block_table.tolist()
+    live_page_ids: set[int] = set()
+    for batch_idx, (context_len, row) in enumerate(
+        zip(context_values, block_rows, strict=True)
+    ):
+        if context_len < 0:
+            raise ValueError(f"context_lens[{batch_idx}] must be nonnegative")
+        live_pages = (context_len + page_size - 1) // page_size
+        if live_pages > block_table.shape[1]:
+            raise ValueError(f"context_lens[{batch_idx}] is not covered by block_table")
+        for logical_page, page_id in enumerate(row):
+            if logical_page < live_pages:
+                if page_id < 0 or page_id >= page_count:
+                    raise ValueError(f"live page id {page_id} is outside page storage")
+                if page_id in live_page_ids:
+                    raise ValueError(f"live page id {page_id} is aliased")
+                live_page_ids.add(page_id)
+            elif page_id != -1:
+                raise ValueError("unused block_table entries must be -1")
+        if 0 < context_len < length:
+            raise ValueError("an active context must be at least as long as the query")
+
+    factor = dim**-0.5 if scale is None else float(scale)
+    q = mx.contiguous(query.reshape(batch * query_heads, length, dim))
+    result = tiny_llm_ext.paged_attention(
+        q,
+        mx.contiguous(key_pages),
+        mx.contiguous(value_pages),
+        mx.contiguous(block_table),
+        mx.contiguous(context_lens),
+        factor,
+        mask == "causal",
+        kv_heads,
+        query_heads,
+    )
+    return mx.contiguous(result.reshape(batch, query_heads, length, dim))

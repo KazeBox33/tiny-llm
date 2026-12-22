@@ -98,6 +98,31 @@ private:
     int start_;
 };
 
+mx::array paged_attention(const mx::array& q, const mx::array& key_pages,
+                          const mx::array& value_pages, const mx::array& block_table,
+                          const mx::array& context_lens, float scale, bool is_causal,
+                          int num_kv_heads, int num_heads, mx::StreamOrDevice s = {});
+
+class PagedAttention : public mx::Primitive {
+public:
+    PagedAttention(mx::Stream stream, float scale, bool is_causal, int num_kv_heads, int num_heads)
+        : mx::Primitive(stream), scale_(scale), is_causal_(is_causal),
+          num_kv_heads_(num_kv_heads), num_heads_(num_heads) {}
+    void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override;
+    void eval_gpu(const std::vector<mx::array>&, std::vector<mx::array>&) override;
+    std::pair<std::vector<mx::array>, std::vector<int>> vmap(
+        const std::vector<mx::array>&, const std::vector<int>&) override {
+        throw std::runtime_error("PagedAttention has no vmap implementation.");
+    }
+    const char* name() const override { return "PagedAttention"; }
+
+private:
+    float scale_;
+    bool is_causal_;
+    int num_kv_heads_;
+    int num_heads_;
+};
+
 mx::array quantized_matmul(
     const mx::array &scales,
     const mx::array &biases,
@@ -129,6 +154,22 @@ private:
     int bits_;
     bool transpose_b_;
     bool use_simd_;
+};
+
+mx::array quantized_embedding(const mx::array& indices, const mx::array& scales,
+                              const mx::array& biases, const mx::array& weight,
+                              int group_size, int bits, mx::StreamOrDevice s = {});
+
+class QuantizedEmbedding : public mx::Primitive {
+public:
+    explicit QuantizedEmbedding(mx::Stream stream) : mx::Primitive(stream) {}
+    void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override;
+    void eval_gpu(const std::vector<mx::array>&, std::vector<mx::array>&) override;
+    std::pair<std::vector<mx::array>, std::vector<int>> vmap(
+        const std::vector<mx::array>&, const std::vector<int>&) override {
+        throw std::runtime_error("QuantizedEmbedding has no vmap implementation.");
+    }
+    const char* name() const override { return "QuantizedEmbedding"; }
 };
 
 }  // namespace tiny_llm_ext
