@@ -8,29 +8,24 @@ def grouped_expert_linear(
     x: mx.array,
     w_experts: QuantizedWeights,
     expert_ids: mx.array,
+    *,
+    sorted_indices: bool = False,
 ) -> mx.array:
-    *leading_dims, input_dim = x.shape
-    flat_x = x.reshape(-1, input_dim)
-    flat_expert_ids = expert_ids.reshape(-1)
-    sort_idx = mx.argsort(flat_expert_ids)
-    inverse_sort_idx = mx.argsort(sort_idx)
-
-    grouped_x = flat_x[sort_idx]
-    grouped_expert_ids = flat_expert_ids[sort_idx]
-    output = mx.gather_qmm(
-        mx.expand_dims(grouped_x, -2),
+    """Apply one packed expert matrix per input row, preserving row order."""
+    if expert_ids.shape != x.shape[:-1]:
+        raise ValueError("expected one expert id per input row")
+    # Each row is a 1 x D matrix; only the right operand varies by expert.
+    return mx.gather_qmm(
+        x[..., None, :],
         w_experts.weight,
         w_experts.scales,
         w_experts.biases,
-        lhs_indices=mx.arange(grouped_x.shape[0]),
-        rhs_indices=grouped_expert_ids,
+        rhs_indices=expert_ids,
         transpose=True,
         group_size=w_experts.group_size,
         bits=w_experts.bits,
-        sorted_indices=True,
+        sorted_indices=sorted_indices,
     ).squeeze(-2)
-    output_dim = w_experts.weight.shape[-2]
-    return output[inverse_sort_idx].reshape(*leading_dims, output_dim)
 
 
 def route_topk(
@@ -39,6 +34,8 @@ def route_topk(
     top_k: int,
     norm_topk_prob: bool = False,
 ) -> tuple[mx.array, mx.array, mx.array]:
+    if not 1 <= top_k <= w_router.weight.shape[0]:
+        raise ValueError("top_k must be between 1 and the number of experts")
     router_logits = quantized_linear(x, w_router)
     router_probs = mx.softmax(router_logits, axis=-1, precise=True)
     expert_ids = mx.argpartition(-router_probs, kth=top_k - 1, axis=-1)[..., :top_k]
@@ -73,17 +70,29 @@ class Moe:
             top_k=self.num_experts_per_tok,
             norm_topk_prob=self.norm_topk_prob,
         )
-        expert_inputs = mx.broadcast_to(
-            mx.expand_dims(x, -2),
-            (batch, length, self.num_experts_per_tok, hidden_size),
-        ).reshape(-1, hidden_size)
-        flat_expert_ids = expert_ids.reshape(-1)
+        # Job t * k + r is the r-th selected expert of token t. Group once
+        # for all three projections, without first copying each token k times.
+        k = self.num_experts_per_tok
+        ids = expert_ids.reshape(-1)
+        tokens = x.reshape(-1, hidden_size)
+        if batch * length == 1:
+            # One token never picks the same expert twice.
+            order = None
+            inputs = mx.broadcast_to(tokens, (k, hidden_size))
+        else:
+            order = mx.argsort(ids)
+            ids = ids[order]
+            inputs = tokens[order // k]
 
-        gate = grouped_expert_linear(expert_inputs, self.w_gate, flat_expert_ids)
-        up = grouped_expert_linear(expert_inputs, self.w_up, flat_expert_ids)
-        expert_outputs = grouped_expert_linear(
-            silu(gate) * up,
-            self.w_down,
-            flat_expert_ids,
-        ).reshape(batch, length, self.num_experts_per_tok, hidden_size)
-        return mx.sum(expert_outputs * mx.expand_dims(expert_scores, -1), axis=-2)
+        def project(rows: mx.array, weights: QuantizedWeights) -> mx.array:
+            return grouped_expert_linear(
+                rows, weights, ids, sorted_indices=order is not None
+            )
+
+        gate = project(inputs, self.w_gate)
+        up = project(inputs, self.w_up)
+        outputs = project(silu(gate) * up, self.w_down)
+        if order is not None:
+            outputs = outputs[mx.argsort(order)]
+        outputs = outputs.reshape(batch, length, k, hidden_size)
+        return mx.sum(outputs * expert_scores[..., None], axis=-2)

@@ -1,7 +1,10 @@
-from mlx_lm import load
-import mlx.core as mx
 import argparse
 import random
+from contextlib import nullcontext
+
+import mlx.core as mx
+from mlx_lm import load
+from mlx_lm.generate import wired_limit
 
 from model_names import shortcut_name_to_full_name
 
@@ -51,7 +54,7 @@ if args.device != "gpu":
 batch_options = {}
 if args.solution == "tiny_llm":
     print("Using your tiny_llm solution")
-    from tiny_llm import models, batch_generate
+    from tiny_llm import batch_generate, models
 
 elif args.solution == "tiny_llm_ref" or args.solution == "ref":
     print("Using tiny_llm_ref solution")
@@ -70,7 +73,14 @@ else:
 args.model = shortcut_name_to_full_name(args.model)
 mlx_model, tokenizer = load(args.model)
 
-with mx.stream(mx.gpu if args.device == "gpu" else mx.cpu):
+moe_run = (
+    args.solution == "tiny_llm"
+    and args.loader == "week3"
+    and getattr(mlx_model.args, "num_experts", 0) > 0
+)
+with mx.stream(mx.gpu if args.device == "gpu" else mx.cpu), (
+    wired_limit(mlx_model) if moe_run else nullcontext()
+):
     dispatch_kwargs = {}
 
     print(

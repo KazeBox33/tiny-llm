@@ -1,9 +1,12 @@
-from mlx_lm import load
-import mlx_lm
-import mlx.core as mx
 import argparse
+from contextlib import nullcontext
 
+import mlx.core as mx
+import mlx_lm
 import mlx_lm.sample_utils
+from mlx_lm import load
+from mlx_lm.generate import wired_limit
+
 from model_names import shortcut_name_to_full_name
 
 parser = argparse.ArgumentParser()
@@ -106,20 +109,20 @@ if args.solution == "tiny_llm":
     print("Using your tiny_llm solution")
     from tiny_llm import (
         models,
+        sampler,
         simple_generate,
         simple_generate_with_kv_cache,
         speculative_generate,
-        sampler,
     )
 
 elif args.solution == "tiny_llm_ref" or args.solution == "ref":
     print("Using tiny_llm_ref solution")
     from tiny_llm_ref import (
         models,
+        sampler,
         simple_generate,
         simple_generate_with_kv_cache,
         speculative_generate,
-        sampler,
     )
 
 elif args.solution == "mlx":
@@ -152,7 +155,15 @@ else:
     draft_mlx_model = None
     draft_tokenizer = None
 
-with mx.stream(mx.gpu if args.device == "gpu" else mx.cpu):
+# Use MLX-LM's temporary residency budget for the large MoE expert bank.
+moe_run = (
+    args.solution == "tiny_llm"
+    and args.loader == "week3"
+    and getattr(mlx_model.args, "num_experts", 0) > 0
+)
+with mx.stream(mx.gpu if args.device == "gpu" else mx.cpu), (
+    wired_limit(mlx_model) if moe_run else nullcontext()
+):
     if use_mlx:
         tiny_llm_model = mlx_model
     else:

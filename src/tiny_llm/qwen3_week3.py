@@ -7,8 +7,8 @@ from .embedding import QuantizedEmbedding
 from .kv_cache import BatchingKvCache, TinyKvCache
 from .moe import Moe
 from .paged_kv_cache import TinyKvPagedCache, TinyKvPagedPool
-from .qwen3_week2 import ProjectionWeight, _project
 from .quantize import QuantizedWeights
+from .qwen3_week2 import ProjectionWeight, _project
 from .week2_kernels import FastRMSNorm, FastRoPE, swiglu
 
 
@@ -204,11 +204,16 @@ class Qwen3ModelWeek3:
         self.mlx_model = mlx_model
 
         def model_weight(layer: Any) -> QuantizedWeights:
-            return QuantizedWeights.from_mlx_layer(
+            weight = QuantizedWeights.from_mlx_layer(
                 layer,
                 use_simdgroup_matmul=True,
                 use_mlx_quantized_linear=use_mlx_quantized_linear,
             )
+            # The MoE checkpoint uses FP16 metadata; keep packed weights shared
+            # and match the BF16 activations expected by the paged kernels.
+            weight.scales = weight.scales.astype(self.precision)
+            weight.biases = weight.biases.astype(self.precision)
+            return weight
 
         self.page_pools = [
             TinyKvPagedPool(page_size=page_size) for _ in range(self.num_hidden_layers)
