@@ -28,7 +28,17 @@ def runner(tmp_path_factory):
     return [exe, Path(tiny_llm_ext.__file__).with_name("tiny_llm_ext.metallib")]
 
 
-@pytest.mark.parametrize("m,n,k", [(10, 256, 97), (32, 128, 32), (65, 384, 37), (33, 128, 1)])
+@pytest.mark.parametrize(
+    "m,n,k",
+    [
+        (10, 256, 97), (32, 128, 32), (65, 384, 37), (33, 128, 1),
+        # Compare public dispatch with the original 32x32 tile and NumPy.
+        (9, 128, 64), (32, 256, 128), (33, 128, 64), (63, 384, 64),
+        (64, 256, 128), (65, 384, 128), (128, 128, 64), (129, 256, 192),
+        # A complete 8x8 region of 128x64 tiles followed by a one-token tail.
+        (1025, 128, 512),
+    ],
+)
 def test_named_prefill_kernel(runner, m, n, k):
     rng = np.random.default_rng(336)
     x = bf16_bits(rng.integers(-16, 17, (m, n)) / 8)

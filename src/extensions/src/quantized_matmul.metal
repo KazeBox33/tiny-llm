@@ -233,3 +233,84 @@ template <typename T>
 }
 
 instantiate_kernel("quantized_matmul_simdgroup_w4a16_g128_bf16", quantized_matmul_simdgroup_w4a16_g128, bfloat16_t);
+
+#if __METAL_VERSION__ >= 400 && __has_include(<MetalPerformancePrimitives/MetalPerformancePrimitives.h>)
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+// Four SIMD groups cooperate on Rows tokens x 64 output channels.
+// Only W is staged. The activation fragments load directly from device memory.
+template <int Rows>
+[[kernel]] void quantized_prefill_nax_w4a16_g128(
+    device const bfloat* scales [[buffer(0)]], device const bfloat* biases [[buffer(1)]],
+    device bfloat* a [[buffer(2)]], device const uint* packed [[buffer(3)]],
+    device bfloat* out [[buffer(4)]], constant int& M [[buffer(5)]],
+    constant int& N [[buffer(6)]], constant int& K [[buffer(7)]],
+    uint2 tile [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+    constexpr int stride = 64 + 8;  // Pad each weight row by 16 bytes.
+    alignas(16) threadgroup bfloat weights[64 * stride];
+
+    // For large projections, visit adjacent token tiles with the same weights.
+    // Transpose the local tile indices only within complete 8x8 regions.
+    if (K % 512 == 0 && (tile.y / 8 + 1) * (8 * Rows) <= uint(M)) {
+        tile = (tile / 8) * 8 + tile.yx % 8;
+    }
+    const int row = tile.y * Rows;
+    const int col = tile.x * 64;
+
+    // Two threads per channel; four packed words give each thread 32 weights.
+    const uint channel = col + tid / 2;
+    const uint offset = (tid % 2) * 32;
+    const size_t scale_row = size_t(channel) * (N / 128);
+    const device uint* src = packed + size_t(channel) * (N / 8) + offset / 8;
+    threadgroup bfloat* dst = weights + (tid / 2) * stride + offset;
+
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> x(a, dextents<int, 2>(N, M));
+    tensor<threadgroup bfloat, extents<int, 64, 64>, tensor_inline> w(
+        weights, extents<int, 64, 64>(), array<int, 2>{1, stride});
+    constexpr auto desc = matmul2d_descriptor(Rows, 64, 64, false, true, false,
+                                             matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto acc = op.template get_destination_cooperative_tensor<
+        decltype(x.slice<64, Rows>(0, 0)), decltype(w), float>();
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < acc.get_capacity(); ++i) acc[i] = 0;
+
+    for (int start = 0; start < N; start += 64) {
+        const uint4 words = *reinterpret_cast<device const packed_uint4*>(src + start / 8);
+        const float4 scale = float4(scales[scale_row + start / 128]);
+        const float4 bias = float4(biases[scale_row + start / 128]);
+        // Do not overwrite W until every SIMD group has consumed it.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) {
+            const ushort2 halves = as_type<ushort2>(words[i]);
+            constexpr ushort4 shifts = ushort4(0, 4, 8, 12);
+            const float4 lo = float4((ushort4(halves.x) >> shifts) & 15u);
+            const float4 hi = float4((ushort4(halves.y) >> shifts) & 15u);
+            auto block = reinterpret_cast<threadgroup bfloat4*>(dst + i * 8);
+            block[0] = bfloat4(fma(lo, scale, bias));
+            block[1] = bfloat4(fma(hi, scale, bias));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (row + Rows <= M) {
+            auto input = x.slice<64, Rows>(start, row);
+            op.run(input, w, acc);
+        } else {
+            // Dynamic slices retain bounds checking for the final partial tile.
+            auto input = x.slice(start, row);
+            op.run(input, w, acc);
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < acc.get_capacity(); ++i) {
+        const auto pos = acc.get_multidimensional_index(i);
+        if (row + pos[1] < M)
+            out[size_t(row + pos[1]) * K + col + pos[0]] = bfloat(acc[i]);
+    }
+}
+
+instantiate_kernel("quantized_prefill_nax_32_w4a16_g128", quantized_prefill_nax_w4a16_g128, 32);
+instantiate_kernel("quantized_prefill_nax_64_w4a16_g128", quantized_prefill_nax_w4a16_g128, 64);
+instantiate_kernel("quantized_prefill_nax_128_w4a16_g128", quantized_prefill_nax_w4a16_g128, 128);
+#endif

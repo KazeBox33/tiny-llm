@@ -260,10 +260,28 @@ void QuantizedMatmul::eval_gpu(
     auto library = d.get_library("tiny_llm_ext");
     const bool use_matvec = use_simd_ && M > 0 && M <= 8;
     const bool use_tile = use_simd_ && M > 8 && out.dtype() == mx::bfloat16;
+    // Require both M5-class GPU hardware and a Metal 4 build of the library.
+    constexpr auto prefill32 = "quantized_prefill_nax_32_w4a16_g128";
+    constexpr auto prefill64 = "quantized_prefill_nax_64_w4a16_g128";
+    constexpr auto prefill128 = "quantized_prefill_nax_128_w4a16_g128";
+    static const bool has_nax = [&] {
+        if (!d.mtl_device()->supportsFamily(MTL::GPUFamilyApple10)) return false;
+        auto names = library->functionNames();
+        for (NS::UInteger i = 0; i < names->count(); ++i) {
+            if (std::string(names->object<NS::String>(i)->utf8String()) == prefill128) {
+                return true;
+            }
+        }
+        return false;
+    }();
+    const bool use_nax = use_tile && has_nax && K % 64 == 0;
+    const int tile_rows = !use_nax || M <= 32 ? 32 : (M <= 64 ? 64 : 128);
     const char *kernel_name = nullptr;
     if (out.dtype() == mx::float16) { //根据dtype选择kernel
         kernel_name = use_matvec ? "quantized_matvec_x2_w4a16_g128_f16"
                                 : "quantized_matmul_w4a16_g128_f16";
+    } else if (use_nax) {
+        kernel_name = tile_rows == 128 ? prefill128 : (tile_rows == 64 ? prefill64 : prefill32);
     } else if (out.dtype() == mx::bfloat16) {
         kernel_name = use_matvec ? "quantized_matvec_x4_fast_w4a16_g128_bf16"
                                 : use_tile ? "quantized_matmul_simdgroup_w4a16_g128_bf16"
@@ -290,8 +308,10 @@ void QuantizedMatmul::eval_gpu(
         if (kernel->threadExecutionWidth() != 32 || kernel->maxTotalThreadsPerThreadgroup() < 128) {
             throw std::runtime_error("quantized prefill requires four 32-lane SIMD groups");
         }
+        const int tile_cols = use_nax ? 64 : 32;
         compute_encoder.dispatch_threadgroups(
-            MTL::Size((K + 31) / 32, (M + 31) / 32, 1), MTL::Size(128, 1, 1)
+            MTL::Size((K + tile_cols - 1) / tile_cols, (M + tile_rows - 1) / tile_rows, 1),
+            MTL::Size(128, 1, 1)
         );
         return;
     }
