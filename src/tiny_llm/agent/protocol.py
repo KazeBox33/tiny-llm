@@ -59,7 +59,7 @@ def parse_action(
     except AgentError:
         raise
     except (ValueError, RecursionError) as exc:
-        raise AgentError("expected one valid JSON object") from exc
+        raise AgentError("response is not valid JSON") from exc
     if not isinstance(fields, dict):
         raise AgentError("expected a JSON object")
 
@@ -79,9 +79,9 @@ def parse_action(
     missing = required - fields.keys()
     extra = fields.keys() - required - optional
     if missing:
-        raise AgentError(f"missing fields: {', '.join(sorted(missing))}")
+        raise AgentError(f"missing fields for {tool}: {', '.join(sorted(missing))}")
     if extra:
-        raise AgentError(f"unexpected fields: {', '.join(sorted(extra))}")
+        raise AgentError(f"unexpected fields for {tool}: {', '.join(sorted(extra))}")
     for key, value in fields.items():
         if key == "argv":
             if (

@@ -203,6 +203,19 @@ def resume_agent(
     """Restore a fresh model and continue after the saved tool observation."""
 
     checkpoint.validate()
+    return _resume_validated(checkpoint, generate, workspace, limits)
+
+
+def _resume_validated(
+    checkpoint: AgentCheckpoint,
+    generate: Generate,
+    workspace: Any,
+    limits: AgentLimits | None,
+    *,
+    follow_up: Message | None = None,
+) -> AgentRun:
+    """Restore the validated prefix, then add any new input once before the loop."""
+
     restore = getattr(generate, "restore_checkpoint", None)
     if not callable(restore):
         raise AgentError("generator does not support checkpoint restore")
@@ -210,6 +223,8 @@ def resume_agent(
     messages = [
         {"role": role, "content": content} for role, content in checkpoint.messages
     ]
+    if follow_up is not None:
+        messages.append(follow_up)
     result = _run_loop(
         checkpoint.task, generate, workspace, limits or AgentLimits(), messages=messages
     )
