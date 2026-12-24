@@ -1,11 +1,11 @@
-"""Week 4, Day 1: validate one decision per turn and retain an event trace."""
+"""Week 4: one validated agent loop for new, paused and resumed runs."""
 
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 from typing import Any
 
-from .checkpoint import AgentCheckpoint
+from .checkpoint import AgentCheckpoint, create_checkpoint
 from .generation import Generate, Message, initial_messages
 from .protocol import (
     AgentAction,
@@ -83,8 +83,30 @@ def run_agent(
 
     if task is None:
         raise ValueError("task must not be empty")
-    limits = limits or AgentLimits()
-    messages = initial_messages(task, build_system_prompt(workspace))
+    result = _run_loop(task, generate, workspace, limits or AgentLimits(), on_event)
+    assert isinstance(result, AgentRun)
+    return result
+
+
+def _run_loop(
+    task: str,
+    generate: Generate,
+    workspace: Any,
+    limits: AgentLimits,
+    on_event: Callable[[AgentEvent], None] | None = None,
+    *,
+    messages: list[Message] | None = None,
+    after_tool_calls: int | None = None,
+) -> AgentRun | AgentCheckpoint:
+    if messages is None:
+        messages = initial_messages(task, build_system_prompt(workspace))
+    save = None
+    if after_tool_calls is not None:
+        save = getattr(generate, "save_checkpoint", None)
+        if not callable(save):
+            raise AgentError("generator does not support checkpoints")
+
+    tool_calls = 0
     events: list[AgentEvent] = []
     invalid = identical = 0
     previous = None
@@ -114,6 +136,7 @@ def run_agent(
         try:
             action = parse_action(response, workspace.available_tools)
         except AgentError as error:
+            action = None
             result = f"error: {error}"
             record(AgentEvent(step, response, None, result))
             previous = None
@@ -139,6 +162,12 @@ def run_agent(
             record(AgentEvent(step, response, action, result))
 
         messages = _append_tool_result(messages, response, result)
+        # Parse errors also enter the conversation, but no tool ran for them.
+        if save is not None and action is not None:
+            tool_calls += 1
+            if tool_calls == after_tool_calls:
+                model = save(messages)
+                return create_checkpoint(task, messages, model)
     return finish("step_limit")
 
 
@@ -151,7 +180,18 @@ def run_to_checkpoint(
 ) -> AgentCheckpoint:
     """Run until a tool observation is complete, then save model and messages."""
 
-    pass
+    if type(after_tool_calls) is not int or after_tool_calls <= 0:
+        raise ValueError("after_tool_calls must be a positive integer")
+    result = _run_loop(
+        task,
+        generate,
+        workspace,
+        limits or AgentLimits(),
+        after_tool_calls=after_tool_calls,
+    )
+    if isinstance(result, AgentRun):
+        raise AgentError(f"run ended before checkpoint: {result.reason}")
+    return result
 
 
 def resume_agent(
@@ -162,4 +202,16 @@ def resume_agent(
 ) -> AgentRun:
     """Restore a fresh model and continue after the saved tool observation."""
 
-    pass
+    checkpoint.validate()
+    restore = getattr(generate, "restore_checkpoint", None)
+    if not callable(restore):
+        raise AgentError("generator does not support checkpoint restore")
+    restore(checkpoint.model)
+    messages = [
+        {"role": role, "content": content} for role, content in checkpoint.messages
+    ]
+    result = _run_loop(
+        checkpoint.task, generate, workspace, limits or AgentLimits(), messages=messages
+    )
+    assert isinstance(result, AgentRun)
+    return result
